@@ -4,7 +4,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../../src/freeorion"
 set_="${1:-base}"
-[ "$set_" = "base" ] && { echo "base: AI unchanged"; exit 0; }
+case "$set_" in base) echo "base: AI unchanged"; exit 0;; mix:*) echo "$set_: mixed game, src/ stays unchanged (fo-bench patches a copy)"; exit 0;; esac
 IFS='+' read -ra nums <<< "$set_"
 for n in "${nums[@]}"; do
     f=$(ls "$HERE"/patches/"$n"_*.diff 2>/dev/null | head -1)

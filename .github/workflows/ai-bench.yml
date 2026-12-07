@@ -1,4 +1,5 @@
-# A/B benchmark of the stock FreeOrion AI: all-AI games on fixed seeds, unchanged AI vs patched AI.
+# A/B benchmark of the stock FreeOrion AI: all-AI games on fixed seeds, unchanged AI vs patched AI,
+# in separate games and in mixed games (half of the empires patched). See experiments/ai-strength/README.md.
 # Run it from the Actions tab ("AI bench" -> Run workflow) or: gh workflow run ai-bench.yml -f seeds='["s1","s2"]'
 name: AI bench
 
@@ -6,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       variants:
-        description: 'JSON list of AI variants: "base" (unchanged) or patch numbers from experiments/ai-strength/patches joined by +'
-        default: '["base", "01+02+03", "01+02+03+04+05+06"]'
+        description: 'JSON list: "base", a patch set like "01+02+03" (all empires), or "mix:01+02+03:odd" / "mix:01+02+03:even" (patched AI for odd / even players in the same game)'
+        default: '["base", "01+02+03+04+05+06", "mix:01+02+03+04+05+06:odd", "mix:01+02+03+04+05+06:even"]'
       seeds:
         description: "JSON list of galaxy seeds (the same seed gives the same galaxy and species in every variant)"
-        default: '["s1", "s2", "s3", "s4"]'
+        default: '["s1", "s2", "s3", "s4", "s5", "s6"]'
       turns:
         description: "play until this turn"
         default: "100"
@@ -20,9 +21,9 @@ on:
       stars:
         description: "number of star systems"
         default: "90"
-      aggression:
-        description: "stock AI aggression (beginner, turtle, cautious, typical, aggressive, maniacal)"
-        default: "maniacal"
+      aggressions:
+        description: "JSON list of stock AI aggression levels (beginner, turtle, cautious, typical, aggressive, maniacal)"
+        default: '["typical", "maniacal"]'
 
 permissions:
   contents: read
@@ -61,7 +62,7 @@ jobs:
         run: ls -la build/freeoriond build/freeorionca
 
   bench:
-    name: ${{ matrix.variant }} / ${{ matrix.seed }}
+    name: ${{ matrix.variant }} / ${{ matrix.aggression }} / ${{ matrix.seed }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -70,6 +71,7 @@ jobs:
       matrix:
         variant: ${{ fromJSON(inputs.variants) }}
         seed: ${{ fromJSON(inputs.seeds) }}
+        aggression: ${{ fromJSON(inputs.aggressions) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install runtime libraries
@@ -89,19 +91,20 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
           SEED: ${{ matrix.seed }}
+          AGGR: ${{ matrix.aggression }}
         run: |
           mkdir -p out
           bin/fo-bench run --label "$VARIANT" --seed "$SEED" --turns "${{ inputs.turns }}" \
-            --players "${{ inputs.players }}" --stars "${{ inputs.stars }}" --aggression "${{ inputs.aggression }}" \
+            --players "${{ inputs.players }}" --stars "${{ inputs.stars }}" --aggression "$AGGR" \
             --out "out/summary.json"
-          echo "ARTIFACT=bench-$(echo "$VARIANT" | tr '+' '_')-$SEED" >> "$GITHUB_ENV"
+          echo "ARTIFACT=bench-$(echo "$VARIANT" | tr '+:' '__')-$AGGR-$SEED" >> "$GITHUB_ENV"
       - name: Pack logs
         if: always()
         run: |
           mkdir -p out
           g=$(ls -d games/bench-* 2>/dev/null | head -1)
           [ -n "$g" ] && tar czf out/logs.tgz -C "$g" game.json server.out freeoriond.log ai-logs 2>/dev/null || true
-          [ -n "$ARTIFACT" ] || echo "ARTIFACT=bench-$(echo "${{ matrix.variant }}" | tr '+' '_')-${{ matrix.seed }}" >> "$GITHUB_ENV"
+          [ -n "$ARTIFACT" ] || echo "ARTIFACT=bench-$(echo "${{ matrix.variant }}" | tr '+:' '__')-${{ matrix.aggression }}-${{ matrix.seed }}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
