@@ -1,0 +1,206 @@
+--- a/default/python/AI/AnnexationAI.py	2026-12-07 21:21:06.692208955 +0000
++++ b/default/python/AI/AnnexationAI.py	2026-12-07 21:30:36.863633712 +0000
+@@ -6,16 +6,70 @@
+ fo.issueAnnexOrder). With a stock client it does nothing.
+ 
+ Called once per turn after PolicyAI, so policy adoption has first claim on the influence stockpile.
++
++Patch 10: annexation is only possible for natives that are supply-connected to one of our planets, and bench logs
++showed that most natives were outside of supply when the AI had the IP, and the few annexable ones cost 80-230 IP
++(5 IP per pop, times 1.1^stability and 1.2^-opinion), more than the stockpile at the time. So
++- natives_supply_bonus() lets the outpost rating favour targets whose supply range would reach annexable natives,
++- annex_wanted_ip() tells PolicyAI how much IP we are saving for the best annexable native, so the influence
++  priority does not drop while we save (capped, see PolicyAI),
++- up to MAX_ANNEX_PER_TURN natives per turn, and every candidate is logged.
+ """
+ import freeOrionAIInterface as fo
+ from logging import debug, info
+ 
++from freeorion_tools.caching import cache_for_current_turn
++
+ # keep this much IP after paying, so that new colony upkeep or a policy swap cannot drive the stockpile negative
+-MIN_IP_RESERVE = 15.0
++MIN_IP_RESERVE = 10.0
+ # and additionally this many turns of current negative income
+ RESERVE_TURNS_OF_DEFICIT = 10
+ # at most this many annexations per turn (each one also lowers future income through colony upkeep)
+-MAX_ANNEX_PER_TURN = 1
++MAX_ANNEX_PER_TURN = 2
++# save for a native only if its cost could be paid within this many turns of current income
++MAX_SAVING_TURNS = 40
++# species whose annexation condition is NoObject (scripting/species/*.focs.py)
++NOT_ANNEXABLE_SPECIES = frozenset({"SP_ANCIENT_GUARDIANS", "SP_EXPERIMENTOR"})
++
++# IP we are saving for an annexation (shortfall of the best candidate), as of the last call
++_wanted_ip = 0.0
++
++
++def annex_wanted_ip() -> float:
++    """IP still missing for the best annexable native (0 if none). Read by PolicyAI."""
++    return _wanted_ip
++
++
++def _has_annex_api() -> bool:
++    return all(hasattr(fo, name) for name in ("canAnnex", "annexationCost", "issueAnnexOrder"))
++
++
++@cache_for_current_turn
++def _native_population_by_system() -> dict:
++    """System id -> total population of unowned native planets that could be annexed some day."""
++    universe = fo.getUniverse()
++    result = {}
++    if not _has_annex_api():
++        return result
++    for pid in universe.planetIDs:
++        planet = universe.getPlanet(pid)
++        if not planet or not planet.unowned or not planet.speciesName:
++            continue
++        if planet.speciesName in NOT_ANNEXABLE_SPECIES:
++            continue
++        pop = planet.currentMeterValue(fo.meterType.population)
++        if pop > 0:
++            result[planet.systemID] = result.get(planet.systemID, 0.0) + pop
++    return result
++
++
++def natives_supply_bonus(system_ids, is_supplied) -> float:
++    """
++    Total population of annexable natives in the given systems that are not yet in our supply range.
++    Used by the outpost rating: an outpost whose supply range reaches natives makes them annexable.
++    """
++    natives = _native_population_by_system()
++    return sum(min(natives[sys_id], 15.0) for sys_id in system_ids if sys_id in natives and not is_supplied(sys_id))
+ 
+ 
+ def _available_ip(empire) -> float:
+@@ -35,20 +89,22 @@
+ 
+ 
+ def generate_annexation_orders() -> None:
+-    if not all(hasattr(fo, name) for name in ("canAnnex", "annexationCost", "issueAnnexOrder")):
++    global _wanted_ip
++    _wanted_ip = 0.0
++    if not _has_annex_api():
+         return  # not the FOAI client build
+     empire = fo.getEmpire()
+     universe = fo.getUniverse()
+     budget = _available_ip(empire)
+-    debug("Annexation: IP budget after reserve %.1f", budget)
+-    if budget <= 0:
+-        return
++    income = empire.resourceProduction(fo.resourceType.influence)
+ 
+     candidates = []
+     for pid in universe.planetIDs:
+         planet = universe.getPlanet(pid)
+         if not planet or not planet.unowned or not planet.speciesName:
+             continue
++        if planet.speciesName in NOT_ANNEXABLE_SPECIES:
++            continue
+         pop = planet.currentMeterValue(fo.meterType.population)
+         if pop <= 0:
+             continue
+@@ -58,20 +114,37 @@
+             cost = fo.annexationCost(pid)
+         except Exception:  # noqa: B902 - never let this optional module break the turn
+             continue
+-        if cost < 0 or cost > budget:
++        if cost < 0:
+             continue
+         # prefer big populations per IP; target population counts too because natives often grow after annexation
+         target_pop = planet.currentMeterValue(fo.meterType.targetPopulation)
+         value = (pop + 0.5 * max(0.0, target_pop - pop) + 3.0) / max(cost, 1.0)
+         candidates.append((value, cost, pid, planet.name, planet.speciesName, pop))
++    debug(
++        "Annexation: IP budget after reserve %.1f, income %.1f, annexable: %s",
++        budget,
++        income,
++        ", ".join("%s (%s, pop %.1f) %.0f IP" % (c[3], c[4], c[5], c[1]) for c in sorted(candidates, reverse=True)),
++    )
+ 
+     candidates.sort(reverse=True)
+     annexed = 0
+     for value, cost, pid, name, species, pop in candidates:
+-        if annexed >= MAX_ANNEX_PER_TURN or cost > budget:
++        if annexed >= MAX_ANNEX_PER_TURN:
+             break
++        if cost > budget:
++            continue
+         res = fo.issueAnnexOrder(pid)
+         info("Annexation: ordering annex of %s (%s, pop %.1f) for %.1f IP -> %s", name, species, pop, cost, res)
+         if res:
+             budget -= cost
+             annexed += 1
++    if annexed:
++        return
++    # nothing affordable: save for the best candidate we could pay within MAX_SAVING_TURNS
++    for value, cost, pid, name, species, pop in candidates:
++        shortfall = cost - max(budget, 0.0)
++        if shortfall > 0 and shortfall <= MAX_SAVING_TURNS * max(income, 0.5):
++            _wanted_ip = shortfall
++            debug("Annexation: saving for %s, %.1f IP missing", name, shortfall)
++            break
+--- a/default/python/AI/PolicyAI.py	2026-12-07 21:21:06.692358429 +0000
++++ b/default/python/AI/PolicyAI.py	2026-12-07 21:30:36.862519005 +0000
+@@ -8,6 +8,7 @@
+ 
+ import PlanetUtilsAI
+ from AIDependencies import Tags
++from AnnexationAI import annex_wanted_ip
+ from aistate_interface import get_aistate
+ from common.fo_typing import PlanetId, SpeciesName
+ from DiplomaticCorp import get_diplomatic_status
+@@ -58,6 +59,8 @@
+ conformance_exclusions = {liberty, diversity, artisans}
+ 
+ initial_influence_priority = 18.0
++# FOAI: at most this much of the IP we save for an annexation counts when determining the influence priority
++ANNEX_SAVING_CAP = 30.0
+ 
+ 
+ class _EmpireOutput:
+@@ -759,6 +762,8 @@
+             return
+         # How much IP would we have available if we keep the current production for 3 turns?
+         forecast = self._ip - self._wanted_ip + 3 * new_production
++        # FOAI: do not let the priority drop while we save IP for an annexation (AnnexationAI, last turn)
++        forecast -= min(annex_wanted_ip(), ANNEX_SAVING_CAP)
+         threshold = 20
+         if forecast < threshold:
+             # Basic value: the lower the forecast, the more urgent we need influence
+--- a/default/python/AI/colonization/calculate_planet_colonization_rating.py	2026-12-07 21:21:06.692635214 +0000
++++ b/default/python/AI/colonization/calculate_planet_colonization_rating.py	2026-12-07 21:30:36.862766843 +0000
+@@ -7,6 +7,7 @@
+ import MilitaryAI
+ import PlanetUtilsAI
+ from aistate_interface import get_aistate
++from AnnexationAI import natives_supply_bonus
+ from buildings import BuildingType
+ from colonization import get_nest_rating, special_is_nest
+ from colonization.calculate_influence import calculate_influence
+@@ -446,6 +447,10 @@
+     return rating, factor
+ 
+ 
++# FOAI: rating per pop of annexable natives that an outpost would bring into supply range (pop 10 -> 30)
++NATIVES_RATING_PER_POP = 0.05 * MINIMUM_COLONY_SCORE
++
++
+ class _OutpostValues(NamedTuple):
+     rating: float
+     planet_supply: int
+@@ -471,6 +476,14 @@
+         details.append(f"supply extension={planet_supply - current_supply}, rating={supply_rating}")
+         return _OutpostValues(supply_rating, planet_supply, 1.0, local_presence.number, details)
+     details.append(f"base_supply={planet_supply}, rating={supply_rating}, factor={supply_factor}")
++    # FOAI: natives can only be annexed when they are supply-connected to one of our planets
++    native_pop = natives_supply_bonus(
++        within_n_jumps(system.systemID, max(int(planet_supply), 0)), lambda sys_id: get_system_supply(sys_id) >= 0
++    )
++    if native_pop:
++        natives_rating = NATIVES_RATING_PER_POP * native_pop
++        supply_rating += natives_rating
++        details.append(f"brings natives with {native_pop:.1f} pop into supply: {natives_rating:.1f}")
+     rating = (
+         local_presence.asteroids_rating
+         + local_presence.ggg_rating

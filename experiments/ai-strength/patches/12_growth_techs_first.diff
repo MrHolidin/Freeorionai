@@ -1,0 +1,47 @@
+--- a/default/python/AI/ResearchAI.py	2026-12-07 21:31:36.388336335 +0000
++++ b/default/python/AI/ResearchAI.py	2026-12-07 21:31:48.222451717 +0000
+@@ -120,6 +120,16 @@
+     )
+ 
+ 
++# FOAI: Exobots can live on almost any outpost (BLD_COL_EXOBOT needs no source planet) and Symbiotic Biology raises the
++# target population of every planet, so that species colony buildings get positive targets. In the stock lists
++# PRO_EXOBOTS comes after about 840 RP of techs (bench logs: researched on turns 48-98, median ~62) and
++# GRO_SYMBIOTIC_BIO after about 1260 RP. Patches 01-09 make the AI place outposts from turn ~15 on; these stayed
++# outposts until Exobots arrived. Fast-track both (with prerequisites, PRO_NANOTECH_PROD) once Robotic Production is
++# done: about 270 RP, i.e. other techs (mostly weapons and armour) arrive ~10-15 turns later.
++GROWTH_TECHS = ("PRO_EXOBOTS", "GRO_SYMBIOTIC_BIO")
++GROWTH_TECHS_MIN_TURN = 10
++
++
+ def research_now(tech_name: str, with_prerequisites: bool = True) -> None:
+     todo = [tech_name]
+     empire = fo.getEmpire()
+@@ -244,6 +254,27 @@
+     # pro sing gen
+     # death ray 1 cleanup
+ 
++    # FOAI: research the techs that turn outposts into colonies early (see GROWTH_TECHS)
++    if fo.currentTurn() >= GROWTH_TECHS_MIN_TURN and tech_is_complete("PRO_ROBOTIC_PROD"):
++        insert_idx = num_techs_accelerated
++        for growth_tech in GROWTH_TECHS:
++            if tech_is_complete(growth_tech) or exclude_tech(growth_tech):
++                continue
++            tech = fo.getTech(growth_tech)
++            if not tech:
++                continue
++            missing = sorted(
++                (t for t in tech.recursivePrerequisites(empire_id) if not tech_is_complete(t)),
++                key=lambda t: fo.getTech(t).researchCost(empire_id),
++            )
++            for name in missing + [growth_tech]:
++                if name not in research_queue_list[:insert_idx]:
++                    res = fo.issueEnqueueTechOrder(name, insert_idx)
++                    debug("Growth techs: fast-tracking %s to position %d, result %d", name, insert_idx, res)
++                insert_idx += 1
++            research_queue_list = get_research_queue_techs()
++        num_techs_accelerated = max(num_techs_accelerated, insert_idx)
++
+     nest_tech = Dep.NEST_DOMESTICATION_TECH
+     artif_minds = Dep.LRN_ARTIF_MINDS_1
+ 

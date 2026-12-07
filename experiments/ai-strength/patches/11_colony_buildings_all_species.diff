@@ -1,0 +1,183 @@
+--- a/default/python/AI/ColonisationAI.py	2026-12-07 21:30:36.862372277 +0000
++++ b/default/python/AI/ColonisationAI.py	2026-12-07 21:31:36.388174031 +0000
+@@ -40,6 +40,14 @@
+ _all_colony_opportunities = {}
+ 
+ 
++def get_all_colony_opportunities() -> dict:
++    """
++    FOAI: planet id -> list of (rating, species name, detail) for every colony builder species, best first,
++    for unowned planets and our own outposts, as evaluated this turn by get_colony_fleets().
++    """
++    return _all_colony_opportunities
++
++
+ @cache_for_current_turn
+ def colony_pod_cost_turns():
+     empire = fo.getEmpire()
+--- a/default/python/AI/ProductionAI.py	2026-12-07 21:30:36.862061839 +0000
++++ b/default/python/AI/ProductionAI.py	2026-12-07 21:34:57.243754284 +0000
+@@ -12,6 +12,7 @@
+ 
+ import AIDependencies
+ import AIstate
++import ColonisationAI
+ import FleetUtilsAI
+ import MilitaryAI
+ import PlanetUtilsAI
+@@ -21,7 +22,7 @@
+ from buildings import BuildingType, BuildingTypeBase, Shipyard, get_empire_drydocks
+ from character.character_module import Aggression
+ from colonization import rate_planetary_piloting
+-from colonization.colony_score import MINIMUM_COLONY_SCORE, MINIMUM_OUTPOST_SCORE
++from colonization.colony_score import MINIMUM_OUTPOST_SCORE
+ from colonization.rate_pilots import GREAT_PILOT_RATING
+ from common.fo_typing import BuildingName, PlanetId, SystemId
+ from empire.buildings_locations import get_best_pilot_facilities
+@@ -50,7 +51,7 @@
+     ShipRoleType,
+     get_priority_production_types,
+ )
+-from expansion_plans import get_colonisable_outpost_ids, get_colonisable_planet_ids
++from expansion_plans import colonies_targeted, get_colonisable_outpost_ids
+ from freeorion_tools import get_named_real, ppstring, tech_is_complete
+ from production import print_building_list, print_capital_info, print_production_queue
+ from turn_state import (
+@@ -749,39 +750,7 @@
+         else:
+             warning("Failed enqueueing %s at planet %s, got result %d", building_name, planet, res)
+ 
+-    # ignore acquired-under-construction colony buildings for which our empire lacks the species
+-    queued_clny_bld_locs = [
+-        element.locationID
+-        for element in (empire.productionQueue)
+-        if (element.name.startswith("BLD_COL_") and empire_has_colony_bld_species(element.name))
+-    ]
+-    colony_bldg_entries = [
+-        entry
+-        for entry in get_colonisable_planet_ids().items()
+-        if entry[1][0] > MINIMUM_COLONY_SCORE
+-        and entry[0] not in queued_clny_bld_locs
+-        and entry[0] in get_empire_outposts()
+-        and not already_has_completed_colony_building(entry[0])
+-    ]
+-    colony_bldg_entries = colony_bldg_entries[: PriorityAI.allottedColonyTargets + 2]
+-    for entry in colony_bldg_entries:
+-        pid = entry[0]
+-        building_name = "BLD_COL_" + entry[1][1][3:]
+-        planet = universe.getPlanet(pid)
+-        building_type = fo.getBuildingType(building_name)
+-        # We may have conquered a planet with a queued colony.
+-        # If we want to build another species, we have to remove the queued one.
+-        _remove_other_colonies(pid, building_name)
+-        if not (building_type and building_type.canBeEnqueued(empire.empireID, pid)):
+-            continue
+-        res = fo.issueEnqueueBuildingProductionOrder(building_name, pid)
+-        debug("Enqueueing %s at planet %d (%s) , with result %d", building_name, pid, planet.name, res)
+-        if res:
+-            res = fo.issueRequeueProductionOrder(empire.productionQueue.size - 1, 2)  # move to near front
+-            debug("Requeueing %s to front of build queue, with result %d", building_name, res)
+-            break
+-        else:
+-            warning("Failed enqueueing %s at planet %s, got result %d" % (building_name, planet, res))
++    _enqueue_colony_buildings()
+ 
+     buildings_to_scrap = ("BLD_EVACUATION", "BLD_GATEWAY_VOID")
+     for pid in get_inhabited_planets():
+@@ -1307,6 +1276,96 @@
+     return 1
+ 
+ 
++# FOAI: colony buildings (BLD_COL_*) on our own outposts.
++# The stock code took the best species per planet from get_colonisable_planet_ids(), required a rating above
++# MINIMUM_COLONY_SCORE (60), cut the list to allottedColonyTargets + 2 entries and enqueued at most one building per
++# turn, checking only canBeEnqueued. Bench logs (patches 01-09) showed three leaks:
++# - BLD_COL_EXOBOT passes canBeEnqueued before PRO_EXOBOTS is researched; the order "succeeds", the server drops
++#   the item ("Placed a non-buildable item in queue") and the loop stops for that turn (57 times in 36 AIs);
++# - a species building needs a supply-connected source planet of that species (pop >= 3, stability >= 5); when the
++#   best species fails that, the outpost was never tried with the second best species (e.g. Exobots), so it stayed
++#   an outpost for the rest of the game (AI_5 typical-s1: Dolz a III, turns 16-60);
++# - targets rated 0-60 (small Exobot colonies) were never converted at all.
++# Now every species with a positive rating (the rating already subtracts the colony's influence upkeep) is tried in
++# order of rating, only buildings the empire can actually produce there are enqueued, and several at once, as long as
++# fewer than 1 + PP / COLONY_BUILDING_PP_PER_SLOT colony buildings are in the queue.
++OWNED_OUTPOST_MIN_COLONY_SCORE = 5.0
++COLONY_BUILDING_PP_PER_SLOT = 20.0
++
++
++def _enqueue_colony_buildings() -> None:
++    empire = fo.getEmpire()
++    universe = fo.getUniverse()
++    # ignore acquired-under-construction colony buildings for which our empire lacks the species
++    queued_clny_bld_locs = [
++        element.locationID
++        for element in empire.productionQueue
++        if (element.name.startswith("BLD_COL_") and empire_has_colony_bld_species(element.name))
++    ]
++    # a queued colony building that does not get its full rate (troop ships, outposts and other items are moved to
++    # the front every turn) is moved to the front: in the bench some waited 30+ turns with 0 PP
++    for index in range(len(empire.productionQueue)):
++        element = empire.productionQueue[index]
++        if not element.name.startswith("BLD_COL_") or element.turnsLeft == -1:
++            continue
++        cost, time = empire.productionCostAndTime(element)
++        if element.allocation < 0.95 * cost / max(time, 1):
++            if index != 0:
++                res = fo.issueRequeueProductionOrder(index, 0)
++                debug("Colony buildings: moving %s (%.1f PP) to the front, result %d", element.name, element.allocation, res)
++                fo.updateProductionQueue()
++            break
++    max_queued = 1 + int(empire.productionPoints / COLONY_BUILDING_PP_PER_SLOT)
++    if len(queued_clny_bld_locs) >= max_queued:
++        debug("Colony buildings: %d queued, limit %d", len(queued_clny_bld_locs), max_queued)
++        return
++    outposts = set(get_empire_outposts())
++    targeted = colonies_targeted()
++    candidates = []
++    for pid, ratings in ColonisationAI.get_all_colony_opportunities().items():
++        if (
++            pid not in outposts
++            or pid in queued_clny_bld_locs
++            or pid in targeted
++            or already_has_completed_colony_building(pid)
++        ):
++            continue
++        for rating in ratings:
++            score, species_name = rating[0], rating[1]
++            if score <= OWNED_OUTPOST_MIN_COLONY_SCORE:
++                break
++            if not species_name:
++                continue
++            building_name = "BLD_COL_" + species_name[3:]
++            building_type = fo.getBuildingType(building_name)
++            if (
++                building_type
++                and building_type.canBeEnqueued(empire.empireID, pid)
++                and empire.canBuild(fo.buildType.BT_BUILDING, building_name, pid)
++            ):
++                candidates.append((score, pid, building_name))
++                break
++    candidates.sort(reverse=True)
++    debug(
++        "Colony buildings: %d queued, limit %d, candidates %s",
++        len(queued_clny_bld_locs),
++        max_queued,
++        [(round(score, 1), pid, name) for score, pid, name in candidates],
++    )
++    for score, pid, building_name in candidates[: max_queued - len(queued_clny_bld_locs)]:
++        planet = universe.getPlanet(pid)
++        # We may have conquered a planet with a queued colony.
++        # If we want to build another species, we have to remove the queued one.
++        _remove_other_colonies(pid, building_name)
++        res = fo.issueEnqueueBuildingProductionOrder(building_name, pid)
++        debug("Enqueueing %s at planet %d (%s), rating %.1f, with result %d", building_name, pid, planet.name, score, res)
++        if res:
++            res = fo.issueRequeueProductionOrder(empire.productionQueue.size - 1, 2)  # move to near front
++            debug("Requeueing %s to front of build queue, with result %d", building_name, res)
++        else:
++            warning("Failed enqueueing %s at planet %s, got result %d" % (building_name, planet, res))
++
++
+ def _get_queued_buildings(pid: PlanetId) -> list[BuildingName]:
+     debug("Buildings already in Production Queue:")
+     capital_queued_buildings = _get_queued_buildings_for_planet(pid)
