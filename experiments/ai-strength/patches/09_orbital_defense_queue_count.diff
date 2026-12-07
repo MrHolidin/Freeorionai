@@ -1,0 +1,14 @@
+--- a/default/python/AI/ProductionAI.py
++++ b/default/python/AI/ProductionAI.py
+@@ -315,8 +315,9 @@
+                         % (aistate.fleetStatus.get(fid, {}).get("nships", 0), universe.getSystem(sys_id))
+                     )
+                     sys_orbital_defenses[sys_id] += aistate.fleetStatus.get(fid, {}).get("nships", 0)
+-            for pid in pids:
+-                sys_orbital_defenses[sys_id] += queued_defenses.get(pid, 0)
++            # FOAI: queued_defenses is keyed by system id, looking it up by planet id never counted the queued ones
++            # and a new Comsat order was added every turn while the queued ones got no PP (seen: 24 orders, 50 ships)
++            sys_orbital_defenses[sys_id] += queued_defenses.get(sys_id, 0)
+             if sys_orbital_defenses[sys_id] < target_orbitals:
+                 num_needed = target_orbitals - sys_orbital_defenses[sys_id]
+                 for pid in pids:

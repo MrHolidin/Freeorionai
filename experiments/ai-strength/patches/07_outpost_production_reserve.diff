@@ -1,0 +1,128 @@
+--- a/default/python/AI/ProductionAI.py
++++ b/default/python/AI/ProductionAI.py
+@@ -21,7 +21,7 @@
+ from buildings import BuildingType, BuildingTypeBase, Shipyard, get_empire_drydocks
+ from character.character_module import Aggression
+ from colonization import rate_planetary_piloting
+-from colonization.colony_score import MINIMUM_COLONY_SCORE
++from colonization.colony_score import MINIMUM_COLONY_SCORE, MINIMUM_OUTPOST_SCORE
+ from colonization.rate_pilots import GREAT_PILOT_RATING
+ from common.fo_typing import BuildingName, PlanetId, SystemId
+ from empire.buildings_locations import get_best_pilot_facilities
+@@ -50,7 +50,7 @@
+     ShipRoleType,
+     get_priority_production_types,
+ )
+-from expansion_plans import get_colonisable_planet_ids
++from expansion_plans import get_colonisable_outpost_ids, get_colonisable_planet_ids
+ from freeorion_tools import get_named_real, ppstring, tech_is_complete
+ from production import print_building_list, print_capital_info, print_production_queue
+ from turn_state import (
+@@ -946,6 +946,10 @@
+     _, _, colony_build_choices = get_best_ship_info(PriorityType.PRODUCTION_COLONISATION)
+     military_emergency = PriorityAI.unmetThreat > (2.0 * MilitaryAI.get_tot_mil_rating())
+ 
++    added_outposts = _keep_outposts_in_queue(capital_id, military_emergency, total_outpost_fleets, max_outpost_fleets)
++    total_outpost_fleets += added_outposts
++    queued_outpost_ships += added_outposts
++
+     debug("Production Queue Priorities:")
+     filtered_priorities = {}
+     for priority_id, score in sorted_priorities:
+@@ -1212,6 +1216,96 @@
+     print_production_queue(after_turn=True)
+ 
+ 
++# FOAI: share of the empire's PP that should go to outpost ships and bases while there are outpost targets.
++# New ships are normally only enqueued from PP left over after the current queue (see the loop at the end of
++# generate_production_orders), and a single warship or troop ship absorbs the whole 15-30 PP of a young empire
++# for many turns, so outposts were built only on ~20 turns of 100 and then often starved behind other items.
++OUTPOST_PP_SHARE = 0.4
++OUTPOST_PP_WINDOW = 10  # turns
++_outpost_pp_history: dict[int, tuple[float, float]] = {}  # turn -> (PP allocated to outposts, total PP)
++
++
++def _keep_outposts_in_queue(
++    capital_id: PlanetId, military_emergency: bool, total_outpost_fleets: int, max_outpost_fleets: int
++) -> int:
++    """
++    FOAI: keep outpost ships in the production queue and give them PP first, as long as the outposts got less than
++    OUTPOST_PP_SHARE of the PP during the last OUTPOST_PP_WINDOW turns.
++
++    :return: number of outpost ships enqueued
++    """
++    empire = fo.getEmpire()
++    aistate = get_aistate()
++    queue = empire.productionQueue
++    turn = fo.currentTurn()
++    total_pp = empire.productionPoints
++    outpost_roles = (ShipRoleType.CIVILIAN_OUTPOST, ShipRoleType.BASE_OUTPOST)
++
++    outpost_elements = []  # (queue index, allocation, max. allocation per turn)
++    for index in range(len(queue)):
++        element = queue[index]
++        if element.buildType != EmpireProductionTypes.BT_SHIP:
++            continue
++        if aistate.get_ship_role(element.designID) in outpost_roles:
++            cost, time = empire.productionCostAndTime(element)
++            outpost_elements.append((index, element.allocation, element.blocksize * cost / max(time, 1)))
++    _outpost_pp_history[turn] = (sum(alloc for _, alloc, _ in outpost_elements), total_pp)
++    for old_turn in [t for t in _outpost_pp_history if t <= turn - OUTPOST_PP_WINDOW]:
++        del _outpost_pp_history[old_turn]
++    spent = sum(alloc for alloc, _ in _outpost_pp_history.values())
++    available = sum(pp for _, pp in _outpost_pp_history.values())
++    share = spent / available if available > 0 else 0.0
++
++    if military_emergency or aistate.get_priority(PriorityType.PRODUCTION_OUTPOST) < 1:
++        return 0
++    if share >= OUTPOST_PP_SHARE:
++        debug("Outpost reserve: outposts got %.0f%% of PP in the last turns, nothing to do", 100 * share)
++        return 0
++
++    # an outpost ship already in the queue that does not get its full rate: give it PP first
++    starved = [
++        index
++        for index, alloc, max_alloc in outpost_elements
++        if alloc < 0.95 * max_alloc and queue[index].turnsLeft != -1
++    ]
++    if starved:
++        if starved[0] != 0:
++            res = fo.issueRequeueProductionOrder(starved[0], 0)
++            debug("Outpost reserve (%.0f%% of PP): moving queued outpost ship to front, result %d", 100 * share, res)
++            fo.updateProductionQueue()
++        return 0
++
++    # all queued outposts are built at full speed (or there are none): maybe add one more
++    max_queued = 1 + int(total_pp / 60)
++    if len(outpost_elements) >= max_queued or total_outpost_fleets >= max_outpost_fleets:
++        return 0
++    num_targets = len([1 for score, _ in get_colonisable_outpost_ids().values() if score > MINIMUM_OUTPOST_SCORE])
++    idle_outpost_fleets = len(
++        FleetUtilsAI.extract_fleet_ids_without_mission_types(
++            FleetUtilsAI.get_empire_fleet_ids_by_role(MissionType.OUTPOST)
++        )
++    )
++    if len(outpost_elements) + idle_outpost_fleets >= num_targets:
++        return 0
++    best_design_id, best_design, build_choices = get_best_ship_info(PriorityType.PRODUCTION_OUTPOST)
++    if best_design is None or not build_choices:
++        return 0
++    loc = capital_id if capital_id in build_choices else random.choice(build_choices)
++    if not fo.issueEnqueueShipProductionOrder(best_design_id, loc):
++        return 0
++    res = fo.issueRequeueProductionOrder(queue.size - 1, 0)
++    debug(
++        "Outpost reserve (%.0f%% of PP, %d targets): enqueued %s at %s and moved it to front, result %d",
++        100 * share,
++        num_targets,
++        best_design.name,
++        PlanetUtilsAI.planet_string(loc),
++        res,
++    )
++    fo.updateProductionQueue()
++    return 1
++
++
+ def _get_queued_buildings(pid: PlanetId) -> list[BuildingName]:
+     debug("Buildings already in Production Queue:")
+     capital_queued_buildings = _get_queued_buildings_for_planet(pid)

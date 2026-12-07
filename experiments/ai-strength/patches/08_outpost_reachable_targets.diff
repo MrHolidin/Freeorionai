@@ -1,0 +1,64 @@
+--- a/default/python/AI/ColonisationAI.py
++++ b/default/python/AI/ColonisationAI.py
+@@ -141,12 +141,14 @@
+     outpost_base_manager.build_bases()
+ 
+     colonization_timer.start("Evaluate All Colony Opportunities")
+-    evaluated_outpost_planet_ids = list(
+-        get_unowned_empty_planets()
++    evaluated_outpost_planet_ids = [
++        pid
++        for pid in get_unowned_empty_planets()
+         - set(outpost_targeted_planet_ids)
+         - set(colony_targeted_planet_ids)
+         - set(reserved_outpost_base_targets)
+-    )
++        if _outpost_target_reachable(pid)
++    ]
+     _all_colony_opportunities.clear()
+     _all_colony_opportunities.update(
+         assign_colonisation_values(evaluated_colony_planet_ids, MissionType.COLONISATION, None, return_all=True)
+@@ -191,6 +193,23 @@
+     colonization_timer.stop_print_and_clear()
+ 
+ 
++def _outpost_target_reachable(pid: int) -> bool:
++    """
++    FOAI: only consider outpost targets at most 2 jumps (1 for cautious characters) outside of our supply range.
++
++    The outpost rating adds the supply extension bonus unscaled by the supply factor, so systems far outside of supply
++    (every system around them is still unsupplied) got the best scores. An outpost ship sent there either may not
++    move that far (MoveUtilsAI.can_travel_to_system, character.may_travel_beyond_supply) and waited at home for the
++    rest of the game, or flew there, ran out of fuel and was stranded. Even if it arrived, the outpost would not be
++    connected to the empire's supply network.
++    """
++    planet = fo.getUniverse().getPlanet(pid)
++    if not planet:
++        return False
++    max_jumps = 2 if get_aistate().character.may_travel_beyond_supply(2) else 1
++    return get_system_supply(planet.systemID) >= -max_jumps
++
++
+ # TODO: clean up suppliable versus annexable
+ def assign_colonisation_values(planet_ids, mission_type, species, detail=None, return_all=False):
+     """Creates a dictionary that takes planetIDs as key and their colonisation score as value."""
+--- a/default/python/AI/AIFleetMission.py
++++ b/default/python/AI/AIFleetMission.py
+@@ -737,6 +737,17 @@
+                 return
+             orders_to_visit_systems = MoveUtilsAI.create_move_orders_to_system(self.fleet, system_to_visit)
+             # TODO: if fleet doesn't have enough fuel to get to final target, consider resetting Mission
++            if (
++                not orders_to_visit_systems
++                and self.type in (MissionType.OUTPOST, MissionType.COLONISATION)
++                and self.fleet.get_system() != system_to_visit
++            ):
++                # FOAI: the target cannot be reached (too far outside of supply for this character, or not enough
++                # fuel). Before, the ship kept this target and waited for the rest of the game; drop the mission so
++                # that ColonisationAI assigns a reachable target next turn.
++                debug(f"{self.fleet} cannot reach {self.target} of mission {self.type}, dropping the mission")
++                self.clear_target()
++                return
+             for fleet_order in orders_to_visit_systems:
+                 self.orders.append(fleet_order)
+ 
