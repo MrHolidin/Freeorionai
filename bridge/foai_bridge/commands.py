@@ -13,6 +13,7 @@ import freeOrionAIInterface as fo
 
 from . import model as m
 from . import textutil as t
+from . import traits
 from .textutil import clean, fnum, named, table, uname
 
 M = fo.meterType
@@ -620,14 +621,23 @@ def sitrep_lines(turn=None):
                 text = text.rstrip("!.") + ": " + incoming_text(int(dict(s["vars"]).get("system")))
             except Exception:
                 pass
+        if s["template"] == "SITREP_POLICY_UNLOCKED":
+            try:
+                pn_ = dict(s["vars"]).get("policy")
+                if pn_ and fo.getEmpire().policyAdopted(pn_):
+                    continue  # the engine re-reports an unlock (e.g. a second unlocking source) for a policy that is already adopted
+            except Exception:
+                pass
         if s["template"] == "SITREP_TECH_RESEARCHED" and s["turn"] == cur_turn:
             try:
                 tn = dict(s["vars"]).get("tech")
                 rq_end = bridge_persist().get("rq_end") or {}
                 if rq_end.get("turn") == cur_turn - 1:
                     q_ = rq_end["q"].get(tn)
-                    if q_ is None or q_[0] + q_[1] < q_[2] - 0.05:
-                        text = text.rstrip(".") + " - FREE: you did not pay the research for it (granted by your species, a special you found or an event)."
+                    # only when it was not in the queue at all: queued techs can finish with numbers that differ slightly
+                    # from the client's projection (costs change when planets are gained), which is not "free"
+                    if q_ is None and rq_end.get("q"):
+                        text = text.rstrip(".") + " - it was not in your research queue: granted for free (by a special, a building, an event or a starting rule)."
             except Exception:
                 pass
         out.append({"turn": s["turn"], "text": text, "template": s["template"], "label": s["label"], "vars": dict(s["vars"])})
@@ -747,9 +757,11 @@ def attention_items(ctx):
     u = m.universe()
     res = m.resources()
     if res["pp"] - res["pp_spent"] > 0.05:
+        wl_ = pp_waste_lines()
         items.append(
-            "PRODUCTION: %s of %s PP are unspent and will be wasted. Queue more items (`fo production options`)."
-            % (fnum(res["pp"] - res["pp_spent"], 2), fnum(res["pp"], 2))
+            "PRODUCTION: %s of %s PP are unspent and will be wasted%s"
+            % (fnum(res["pp"] - res["pp_spent"], 2), fnum(res["pp"], 2),
+               (": " + " | ".join(x.strip() for x in wl_)) if wl_ else ". Queue more items (`fo production options`).")
         )
     if res["rp"] - res["rp_spent"] > 0.05:
         items.append(
@@ -769,7 +781,7 @@ def attention_items(ctx):
         left = int(res["ip_stockpile"] / -res["ip_production"])
         if left <= 40:
             items.append(
-                "INFLUENCE: income is negative (%+.2f IP/turn); the stockpile of %s IP lasts about %d more turn%s. Every new colony and adopted policy costs influence each turn. "
+                "INFLUENCE: income is negative (%+.2f IP/turn); the stockpile of %s IP lasts about %d more turn%s. Every colony (and outpost, less) adds influence upkeep each turn; policies cost their adoption price once, but some (e.g. Bureaucracy, Centralization) also reduce planets' influence while adopted - `fo planet <capital>` lists the influence lines. "
                 "`fo focus <planet>` shows what an influence focus would give." % (res["ip_production"], fnum(res["ip_stockpile"], 2), left, "" if left == 1 else "s")
             )
     try:
@@ -804,9 +816,20 @@ def attention_items(ctx):
                 continue
             if "outpost" in info["role"] or "colony" in info["role"]:
                 colony_idle.append(info)
+            elif f.speed <= 0 and info.get("damage_per_bout", 0) <= 0:
+                continue  # immobile base hull (e.g. a detection Comsat): it cannot be given orders anyway
             else:
                 idle.append(info)
     sg_ = supply_groups()
+    try:
+        in_any = set().union(*sg_) if sg_ else set()
+        cut = [pid_ for pid_ in m.my_planet_ids() if u.getPlanet(pid_) and u.getPlanet(pid_).systemID not in in_any]
+        if cut and sg_:
+            items.append("OUT OF SUPPLY: planet(s) %s are outside your supply network: they share no PP with the rest, lose stability for not being connected to the capital, "
+                         "and ships there get no fuel or repair. Usually an enemy's stronger supply range or a blockade took the system; raise supply range (techs, outposts nearby) "
+                         "or clear the enemy. `fo galaxy` shows who supplies it." % ", ".join(m.ref(x) for x in cut[:6]))
+    except Exception:
+        pass
     if len(sg_) > 1:
         items.append("SUPPLY SPLIT: %d of your systems (%s) are cut off from the capital's supply group and share no PP with it; items queued there get almost no PP. See `fo empire`."
                      % (sum(len(g) for g in sg_[1:]), ", ".join(m.ref(x) for g in sg_[1:] for x in sorted(g))[:200]))
@@ -854,10 +877,24 @@ def attention_items(ctx):
     near = set(mine)
     for sid in mine:
         near.update(m.system_neighbors(sid).keys())
+    my_fleet_at = {}
+    for fid_ in m.my_fleet_ids():
+        f_ = u.getFleet(fid_)
+        if not f_:
+            continue
+        for s_ in (f_.systemID, f_.finalDestinationID):
+            if s_ is not None and s_ >= 0:
+                my_fleet_at.setdefault(s_, set()).add(fid_)
+    near.update(my_fleet_at.keys())
     groups = {}
+    final_of = {}
     for fid in m.visible_foreign_fleet_ids():
         f = u.getFleet(fid)
         where = f.systemID if f.systemID >= 0 else f.nextSystemID
+        if f.systemID < 0 and f.finalDestinationID in near and where not in near:
+            where = f.finalDestinationID
+        if f.systemID < 0:
+            final_of[fid] = f.finalDestinationID
         if where in near:
             info = m.fleet_info(fid)
             if info["damage_per_bout"] <= 0:
@@ -878,7 +915,18 @@ def attention_items(ctx):
         else:
             what = "%d armed %s fleets %s (%d ships, together dmg/bout %s, HP %s)" % (len(g["ids"]), who, ",".join("[%d]" % x for x in sorted(g["ids"])[:8]) + ("..." if len(g["ids"]) > 8 else ""),
                                                                                     g["ships"], fnum(g["dmg"]), fnum(g["hp"]))
-        items.append("THREAT: %s %s %s%s. (`fo simulate %d` estimates a fight there)" % (what, "in" if there else "heading to", m.ref(where), " (YOUR system)" if where in mine else " (next to your territory)", where))
+        extra_ = ""
+        if not there:
+            fin_ = set(final_of.get(x_, -1) for x_ in g["ids"])
+            if fin_ == {where}:
+                extra_ = ", stopping there"
+            elif where not in fin_:
+                extra_ = ", passing through (final destination %s)" % ", ".join(m.ref(x_) if x_ >= 0 else "unknown" for x_ in sorted(fin_))
+        own_ = sorted(my_fleet_at.get(where, set()))
+        if own_:
+            extra_ += "; YOUR fleet(s) %s %s there" % (",".join("[%d]" % x_ for x_ in own_[:6]), "are/will be")
+        loc_ = " (YOUR system)" if where in mine else (" (next to your territory)" if where not in my_fleet_at or any(where in m.system_neighbors(x_) for x_ in mine) else "")
+        items.append("THREAT: %s %s %s%s%s. (`fo simulate %d` estimates a fight there)" % (what, "in" if there else "heading to", m.ref(where), loc_, extra_, where))
     # opportunities: planets that can be annexed right now, troop ships sitting next to a planet they could take
     try:
         stock_free = res["ip_stockpile"] - res.get("ip_spending_this_turn", 0.0)
@@ -1622,6 +1670,47 @@ def group_pp(group):
         return None
 
 
+def pp_waste_lines():
+    """Explain where unspent PP is: per group of planets that share PP (engine planetsWithWastedPP)."""
+    out = []
+    try:
+        u = m.universe()
+        e = m.me()
+        avail_raw = m.map_items(e.planetsWithAvailablePP)
+        alloc = dict((frozenset(int(x) for x in k), v) for k, v in m.map_items(e.planetsWithAllocatedPP))
+        avail = {}
+        wasted = {}
+        for k, v in avail_raw:
+            fk = frozenset(int(x) for x in k)
+            avail[fk] = v
+            wasted[fk] = v - alloc.get(fk, 0.0)
+        groups = supply_groups()
+        cap_g = groups[0] if groups else set()
+        q = m.production_queue()
+        for planets, w in wasted.items():
+            if w < 0.05:
+                continue
+            pids = [int(x) for x in planets]
+            sids = set(u.getPlanet(x).systemID for x in pids if u.getPlanet(x))
+            av = avail.get(planets, None)
+            names = ", ".join(m.ref(x) for x in pids[:6]) + (" ..." if len(pids) > 6 else "")
+            items_here = [el for el in q if el.get("location") is not None and u.getPlanet(el["location"]) and u.getPlanet(el["location"]).systemID in sids]
+            if sids & cap_g:
+                why = ("the capital's group: queued items here cannot absorb more (each item may take at most cost/min-turns per turn, items beyond the "
+                       "projects in progress need more PP) - queue more items or more units")
+            else:
+                outside = not any(sids & g for g in groups)
+                why = ("an ISOLATED group (%s), so its PP can only be spent on items located at these planets; %s"
+                       % ("its system is outside your supply network, so the planet forms a group of its own" if outside else "not connected to the capital's supply group",
+                          ("the item(s) queued here (%s) cannot absorb more per turn (each item takes at most cost/min-turns per turn): queue another item here, "
+                           "or reconnect the group to the capital's supply" % ", ".join("#%d %s" % (el["index"], el["name"]) for el in items_here[:3])) if items_here else
+                          "nothing is queued here: queue something at one of these planets, or reconnect the group (supply range techs, an outpost in between)"))
+            out.append("  %s PP unspent in the group of %s (that group has %s PP): %s." % (fnum(w, 2), names, fnum(av, 2) if av is not None else "?", why))
+    except Exception:
+        pass
+    return out
+
+
 def isolated_note(sid):
     """Text if system sid is in a supply group of yours that is NOT connected to the capital's group, else ''."""
     groups = supply_groups()
@@ -1707,6 +1796,36 @@ def combat_owner(pid):
     return rec
 
 
+def inbound_threats(sids):
+    """Visible armed hostile fleets (not yet there) whose next or final destination is one of `sids`.
+    Returns {sid: [(fid, text), ...]}."""
+    u = m.universe()
+    want = set(sids)
+    out = {}
+    for fid in m.visible_foreign_fleet_ids():
+        f = u.getFleet(fid)
+        if not f or f.empty:
+            continue
+        dests = [x for x in (f.finalDestinationID, f.nextSystemID) if x is not None and x >= 0 and x != f.systemID]
+        hit = [x for x in dests if x in want]
+        if not hit:
+            continue
+        if f.owner >= 0 and m.diplo_status(f.owner) in ("peace", "allied"):
+            continue
+        info = m.fleet_info(fid)
+        if info.get("damage_per_bout", 0) <= 0:
+            continue
+        eta = m.fleet_eta(f) if f.finalDestinationID == hit[0] else None
+        who = "monster" if f.owner < 0 else m.owner_label(f.owner)
+        stop = "stops there" if f.finalDestinationID == hit[0] else "passes through (its final destination is %s)" % (
+            m.ref(f.finalDestinationID) if f.finalDestinationID >= 0 else "unknown")
+        txt = "%s fleet %s (%d ship%s, %s dmg/bout, %s HP) is heading there, %s%s" % (
+            who, m.ref(fid), info["n_ships"], "" if info["n_ships"] == 1 else "s", fnum(info["damage_per_bout"]), fnum(info["structure"]),
+            stop, ", arriving in about %d turn(s)" % eta if eta else "")
+        out.setdefault(hit[0], []).append((fid, txt))
+    return out
+
+
 def system_threats(sid):
     """Known armed presence at a system that would shoot at my ships: monsters, fleets and planets of empires at war."""
     u = m.universe()
@@ -1761,9 +1880,12 @@ def system_threats(sid):
             continue
         seen = m.partial_seen_turn(pid)
         # a planet shoots with its CURRENT defence; it regrows toward the maximum when it is left alone
-        text = "%s planet %s (defence %s now%s, shield %s now%s%s)" % (
-            m.owner_label(pl.owner), m.ref(pid), fnum(d_now), (" - max %s" % fnum(d_max)) if d_max > d_now + 0.05 else "",
-            fnum(s_now), (" - max %s" % fnum(s_max)) if s_max > s_now + 0.05 else "", ", last seen turn %d" % seen if seen < turn else "")
+        when = "now" if seen >= turn else "on turn %d" % seen
+        text = "%s planet %s (defence %s %s%s, shield %s %s%s%s)" % (
+            m.owner_label(pl.owner), m.ref(pid), fnum(d_now), when, (" - max %s" % fnum(d_max)) if d_max > d_now + 0.05 else "",
+            fnum(s_now), when, (" - max %s" % fnum(s_max)) if s_max > s_now + 0.05 else "",
+            "; not seen since turn %d, so probably regrown toward the max" % seen if seen < turn and (d_max > d_now + 0.05 or s_max > s_now + 0.05) else
+            (", last seen turn %d" % seen if seen < turn else ""))
         out.append({"kind": "planet", "id": pid, "owner": pl.owner, "damage": d_now, "max_damage": d_max, "hp": d_now + s_now, "stance": "planet", "stale": seen < turn, "seen": seen, "text": text})
     out.sort(key=lambda d: -d["damage"])
     return out
@@ -2088,7 +2210,7 @@ def fleet_where(fi):
             det_ = my_detection_strength()
             st_ = fi.get("stealth", 0) or 0
             gone = (" - you are there now and do not see it: its remembered stealth %s is ABOVE your detection strength %s, so it is most likely still there, invisible to you "
-                    "(you cannot shoot it, and it blocks colonising); research SPY_DETECT techs" % (fnum(st_), fnum(det_))) if st_ > det_ else \
+                    "(you cannot shoot it, and it blocks colonising); %s" % (fnum(st_), fnum(det_), detect_tech_hint(st_))) if st_ > det_ else \
                    " - you are there now and do not see it although your detection strength %s beats its remembered stealth %s: it left or died" % (fnum(det_), fnum(st_))
         return "LAST SEEN turn %d at %s (not visible now, may have moved%s)" % (fi["last_seen"], where, gone)
     if fi["system"] >= 0:
@@ -2262,7 +2384,7 @@ def cmd_planet(ctx, args):
         elif pi["last_seen"] < fo.currentTurn():
             det = my_detection_strength()
             if pi["stealth"] > det:
-                why = "its stealth %s exceeds your empire's detection strength %s - research detection techs (SPY_DETECT_*) to see it, being close does not help" % (fnum(pi["stealth"]), fnum(det))
+                why = "its stealth %s exceeds your empire's detection strength %s - %s; being close does not help" % (fnum(pi["stealth"]), fnum(det), detect_tech_hint(pi["stealth"]))
             elif i_am_present(pi["system"]):
                 why = "you have objects in the system but none with enough detection RANGE reaches it, or its real stealth is higher than the remembered %s (your detection strength: %s)" % (fnum(pi["stealth"]), fnum(det))
             else:
@@ -2349,6 +2471,8 @@ def cmd_planet(ctx, args):
     if acct:
         lines.append("  what contributes to the main meters (from effect accounting):")
         lines.extend("    " + a for a in acct)
+    xl = xenophobia_lines(p)
+    lines.extend(xl)
     data = dict(pi)
     data["detectable"] = not stealth_block(p)
     if not mine:
@@ -2374,6 +2498,127 @@ ACCT_METERS = [
     ("maxSupply", "supply range"),
     ("maxTroops", "max troops"),
 ]
+
+
+def xenophobia_lines(p):
+    """XENOPHOBIC species: which planets of other species count (species_macros/xenophobic.py), and for a planet near
+    a xenophobic species' planet the harassment malus."""
+    out = []
+    try:
+        u = m.universe()
+        if not p or not p.speciesName or p.systemID < 0:
+            return out
+        sp = fo.getSpecies(p.speciesName)
+        me = m.my_id()
+        maxj = 4
+        def near(cond):
+            res = []
+            for pid2 in u.planetIDs:
+                q = u.getPlanet(pid2)
+                if not q or q.id == p.id or not q.speciesName or q.systemID < 0 or not cond(q):
+                    continue
+                try:
+                    j = u.jumpDistance(p.systemID, q.systemID)
+                except Exception:
+                    continue
+                if j is None or j < 0 or j > maxj:
+                    continue
+                res.append((j, q))
+            return sorted(res, key=lambda x: x[0])
+        def low_brain(q):
+            s2 = fo.getSpecies(q.speciesName)
+            return bool(s2 and "LOW_BRAINPOWER" in list(s2.tags))
+        def conc(q):
+            return any(u.getBuilding(b) and u.getBuilding(b).buildingTypeName == "BLD_CONC_CAMP" for b in q.buildingIDs)
+        if sp and "XENOPHOBIC" in list(sp.tags):
+            purity = False
+            try:
+                purity = fo.getEmpire().policyAdopted("PLC_RACIAL_PURITY")
+            except Exception:
+                pass
+            rows = near(lambda q: q.speciesName != p.speciesName and not low_brain(q) and not conc(q)
+                        and not (purity and q.ownedBy(p.owner)))
+            if rows:
+                cur_vis = [(j, q) for j, q in rows if m.visibility(q.id) in ("partial", "full")]
+                tot = sum(0.5 * (maxj + 1 - j) for j, q in cur_vis)
+                out.append("  XENOPHOBIC (%s): planets of other species within %d jumps (each costs this planet 0.5 x (5 - jumps) target stability "
+                           "while you can SEE it this turn): %s. Counting the currently visible ones: %s target stability%s."
+                           % (p.speciesName, maxj, "; ".join("%s %s at %d jump(s)%s" % (m.ref(q.id), q.speciesName, j,
+                              "" if m.visibility(q.id) in ("partial", "full") else " (not visible now - counts when seen)") for j, q in rows[:10]),
+                              "about -" + fnum(tot, 1) if tot else "0 now", " (the effect accounting above may lag one turn)" if tot else ""))
+            else:
+                out.append("  XENOPHOBIC (%s): no planets of other species within %d jumps - no stability malus now." % (p.speciesName, maxj))
+        elif not (sp and "LOW_BRAINPOWER" in list(sp.tags)):
+            xen = near(lambda q: q.speciesName != p.speciesName and "XENOPHOBIC" in list((fo.getSpecies(q.speciesName) or sp).tags))
+            if xen:
+                out.append("  NEAR XENOPHOBES: %s - this planet loses about %s target stability ('xenophobic harassment', 0.5 x (5 - jumps) each)."
+                           % ("; ".join("%s %s at %d jump(s)" % (m.ref(q.id), q.speciesName, j) for j, q in xen[:6]), fnum(sum(0.5 * (5 - j) for j, q in xen), 1)))
+    except Exception:
+        pass
+    return out
+
+
+DETECT_TECHS = [("SPY_DETECT_1", 10), ("SPY_DETECT_2", 30), ("SPY_DETECT_3", 50), ("SPY_DETECT_4", 70), ("SPY_DETECT_5", 200)]
+
+
+def detect_tech_hint(stealth):
+    """Which SPY_DETECT tech gives a detection strength above `stealth` (strength is that of the best one researched)."""
+    try:
+        e = fo.getEmpire()
+        for tech, strength in DETECT_TECHS:
+            if strength > (stealth or 0):
+                if e.techResearched(tech):
+                    return "your techs already give strength %d; the planet's real stealth may be higher than remembered" % strength
+                return "research %s (detection strength %d > stealth %s; `fo tech %s`)" % (tech, strength, fnum(stealth), tech)
+        return "no detection tech beats stealth %s" % fnum(stealth)
+    except Exception:
+        return "research detection techs (SPY_DETECT_1..5 give strength 10/30/50/70/200)"
+
+
+_UNLOCKERS = {}
+
+
+def policy_unlockers(name):
+    """Techs / policies / buildings whose unlock list contains policy `name` (cached per process)."""
+    if not _UNLOCKERS:
+        _UNLOCKERS["_built"] = True
+        rx = re.compile(r'Item type = \S+ name = "(PLC_\w+)"')
+        try:
+            for tn in fo.techs():
+                tch = fo.getTech(tn)
+                for it in (tch.unlockedItems if tch else []):
+                    if "olicy" in str(it.type):
+                        _UNLOCKERS.setdefault(it.name, []).append(("tech", tn))
+        except Exception:
+            pass
+        try:
+            for pn in fo.policies():
+                for x in rx.findall(fo.getPolicy(pn).dump()):
+                    _UNLOCKERS.setdefault(x, []).append(("policy", pn))
+        except Exception:
+            pass
+        try:
+            for k in t.stringtable():
+                if k.startswith("BLD_") and fo.getBuildingType(k):
+                    for x in rx.findall(fo.getBuildingType(k).dump(0)):
+                        _UNLOCKERS.setdefault(x, []).append(("building", k))
+        except Exception:
+            pass
+    return _UNLOCKERS.get(name, [])
+
+
+def unlock_hint(name):
+    e = fo.getEmpire()
+    out = []
+    for kind, n in policy_unlockers(name):
+        if kind == "tech":
+            st = "researched" if e.techResearched(n) else ("%d%% done" % round(100 * min(1.0, e.researchProgress(n) / max(0.001, fo.getTech(n).researchCost(m.my_id())))))
+            out.append("tech %s (%s; `fo tech %s`)" % (n, st, n))
+        elif kind == "policy":
+            out.append("adopting policy %s%s" % (n, " (adopted)" if e.policyAdopted(n) else ""))
+        else:
+            out.append("building %s" % n)
+    return ("unlocked by: " + " or ".join(out)) if out else "no unlocking tech/policy/building found in the content"
 
 
 def meter_accounting(pid):
@@ -2435,7 +2680,7 @@ def takeover_lines(pid, pi):
             if dg and dg.get("never"):
                 out.append("  taking it by ANNEXATION: impossible for the species %s." % pi["species"])
             elif can:
-                out.append("  taking it by ANNEXATION: possible NOW for %s IP (`fo annex %d`); you have %s IP." % (fnum(cost, 1), pid, fnum(m.resources()["ip_stockpile"], 1)))
+                out.append("  taking it by ANNEXATION: possible NOW for %s IP (`fo annex %d`); you have %s IP. %s" % (fnum(cost, 1), pid, fnum(m.resources()["ip_stockpile"], 1), annex_cost_breakdown(pid)))
             else:
                 out.append("  taking it by ANNEXATION (colonies of an empire you are at war with can be annexed like natives): cost %s IP, currently NOT possible. %s"
                            % (fnum(cost, 1) if cost is not None and cost >= 0 else "?", annex_requirements(pid)))
@@ -2480,7 +2725,7 @@ def colonize_hint(pid):
         return "natives: can be invaded with troop ships (needs more troops than the planet's %s), or annexed with influence%s%s." % (
             fnum(m.cur(p, M.troops), 1),
             " for %s IP" % fnum(cost, 1) if cost is not None and cost >= 0 else "",
-            " (annexation currently possible: `fo annex %d`)" % pid if can else " (annexation currently NOT possible. " + annex_requirements(pid) + ")",
+            " (annexation currently possible: `fo annex %d`. %s)" % (pid, annex_cost_breakdown(pid)) if can else " (annexation currently NOT possible. " + annex_requirements(pid) + ")",
         )
     sb_ = stealth_block(p)
     if sb_:
@@ -2515,6 +2760,30 @@ def cmd_targets(ctx, args):
     data = []
     skipped_foreign = 0
     n_hidden = 0
+    pending = {}
+    try:
+        for shid_, pid_ in (ctx.bridge.persist.get("auto_colonize") or {}).items():
+            if u.getShip(int(shid_)) and not m.is_destroyed(int(shid_)):
+                pending.setdefault(int(pid_), []).append("ship [%s] flying there to settle" % shid_)
+        for fid_ in m.my_fleet_ids():
+            f_ = u.getFleet(fid_)
+            for shid_ in (f_.shipIDs if f_ else []):
+                sh_ = u.getShip(shid_)
+                if sh_ and sh_.orderedColonizePlanet >= 0:
+                    pending.setdefault(sh_.orderedColonizePlanet, []).append("ship [%d] settles it this turn" % shid_)
+                if sh_ and sh_.orderedInvadePlanet >= 0:
+                    pending.setdefault(sh_.orderedInvadePlanet, []).append("ship [%d] invades it this turn" % shid_)
+    except Exception:
+        pass
+    likes_ = {}
+    for sp_ in species:
+        so_ = fo.getSpecies(sp_)
+        if so_:
+            for x_ in so_.likes:
+                likes_.setdefault(x_, []).append("liked by " + sp_.replace("SP_", ""))
+            for x_ in so_.dislikes:
+                likes_.setdefault(x_, []).append("DISLIKED by " + sp_.replace("SP_", ""))
+    enemy_rows = []
     for sid in u.systemIDs:
         s = u.getSystem(sid)
         if not s:
@@ -2534,6 +2803,22 @@ def cmd_targets(ctx, args):
         thr_txt = "; ".join("%s %s dmg" % (x["kind"] if x["owner"] < 0 else "E%d %s" % (x["owner"], x["kind"]), fnum(x["damage"])) for x in thr[:2])
         for pid in s.planetIDs:
             p = u.getPlanet(pid)
+            if p and not p.unowned and not p.ownedBy(m.my_id()) and p.speciesName and m.diplo_status(p.owner) == "war":
+                try:
+                    pe = m.planet_info(pid)
+                    ann = ""
+                    c_ = fo.annexationCost(pid)
+                    if c_ is not None and c_ >= 0:
+                        ann = "annex %s IP%s" % (fnum(c_, 1), "" if fo.canAnnex(pid) else " (not possible now)")
+                    enemy_rows.append(((dist if dist is not None else 999, -pe["pop"]), [
+                        "%s [%d]" % (pe["name"], pid), m.ref(sid), "" if dist is None else dist, m.owner_label(p.owner), p.speciesName.replace("SP_", ""),
+                        fnum(pe["pop"]), "%s (max %s)" % (fnum(pe["troops"], 1), fnum(pe["max_troops"], 1)),
+                        "%s/%s" % (fnum(pe["shield"]), fnum(pe["max_shield"])), "%s/%s" % (fnum(pe["defense"]), fnum(pe["max_defense"])),
+                        ("t%d" % pe["last_seen"]) if pe["last_seen"] < fo.currentTurn() else "now", ann,
+                        "; ".join(pending.get(pid, []))]))
+                except Exception:
+                    pass
+                continue
             if not p or not p.unowned:
                 continue
             pi = m.planet_info(pid)
@@ -2585,11 +2870,16 @@ def cmd_targets(ctx, args):
                 score = 1.0 if pi["specials"] else 0.5
             if pi["type"] in ("gasGiant", "asteroids") and not p.speciesName:
                 how += " (gas giant: generator later)" if pi["type"] == "gasGiant" else " (asteroids: mining/hulls later)"
-            hidden_ = m.cur(p, M.stealth) > det_now
+            hidden_ = det_now < m.cur(p, M.stealth) < 60000
+            if m.cur(p, M.stealth) >= 60000:
+                how += " (stealth unknown: never scanned)"
             if hidden_:
                 how = "NOT POSSIBLE NOW: stealth %s > your detection strength %s (later: %s)" % (fnum(m.cur(p, M.stealth)), fnum(det_now), how.split(" (")[0])
                 score = -1.0
                 n_hidden += 1
+            if pid in pending:
+                how = "PENDING (%s) | %s" % ("; ".join(pending[pid]), how)
+            spec_txt = ",".join("%s%s" % (x_, " (%s)" % "/".join(likes_[x_]) if x_ in likes_ else "") for x_ in pi["specials"])
             rows.append(
                 (
                     (dist if dist is not None else 999, -score),
@@ -2603,11 +2893,12 @@ def cmd_targets(ctx, args):
                         pi["size"],
                     ]
                     + envs
-                    + [how, natives, ",".join(pi["specials"]), thr_txt],
+                    + [how, natives, spec_txt, thr_txt],
                 )
             )
             data.append({"planet": pid, "system": sid, "jumps": dist, "in_supply": sid in sup, "foreign_supply": foreign_supply.get(sid, []), "type": pi["type"], "size": pi["size"],
-                         "env": dict(zip(species, envs)), "best_use": how, "outpost_supply_range": outpost_supply_range(pi), "detectable": not hidden_, "stealth": m.cur(p, M.stealth), "natives": natives, "specials": pi["specials"], "threats": [x["text"] for x in thr]})
+                         "env": dict(zip(species, envs)), "best_use": how, "outpost_supply_range": outpost_supply_range(pi), "detectable": not hidden_, "stealth": m.cur(p, M.stealth), "natives": natives, "specials": pi["specials"], "special_opinions": {x_: likes_[x_] for x_ in pi["specials"] if x_ in likes_},
+                         "pending": pending.get(pid, []), "threats": [x["text"] for x in thr]})
     rows.sort(key=lambda r: r[0])
     header = ["planet", "system", "jumps*", "supply", "range+", "type", "size"] + ["env %s (est.pop)" % sp.replace("SP_", "") for sp in species] + ["best use", "natives", "specials", "known threats in system"]
     out = table([r[1] for r in rows], header)
@@ -2627,11 +2918,34 @@ def cmd_targets(ctx, args):
             "gas giant -1, asteroids 0, plus 1 for each of CON_ORBITAL_CON / CON_CONTGRAV_ARCH; a populated colony adds its species' supply skill (usually +1). "
             "Range 0 supplies only its own system - it does not bridge a gap between two supply groups.")
     if n_hidden:
-        out += "\n%d planet(s) marked NOT POSSIBLE NOW are too stealthy to be detected: a planet you cannot see can be neither settled nor invaded, a ship sent there waits in vain. Detection strength grows with the SPY_DETECT_* techs (`fo tech SPY_DETECT_2`)." % n_hidden
+        out += "\n%d planet(s) marked NOT POSSIBLE NOW are too stealthy to be detected: a planet you cannot see can be neither settled nor invaded, a ship sent there waits in vain. Detection strength comes from the best SPY_DETECT tech researched: SPY_DETECT_1/2/3/4/5 = 10/30/50/70/200 (yours now: %s); `fo planet <id>` names the tech a planet needs." % (n_hidden, fnum(my_detection_strength()))
     if skipped_foreign:
         out += "\n%d never-scanned planets inside foreign supply ranges are left out (most likely enemy colonies; see `fo system <id>`)." % skipped_foreign
+    if any(x_ in likes_ for r_ in data for x_ in r_["specials"]):
+        out += ("\nspecials marked liked/DISLIKED: a species' planets get more/less stability (about +/-0.5 x a factor, more on the planet itself) when such a special is "
+                "in your empire or nearby; a colony of a species ON a planet with a special it dislikes is unhappy. Buildings count too (`fo species <SP>` lists all).")
+    if enemy_rows:
+        enemy_rows.sort(key=lambda r: r[0])
+        out += "\n\nEnemy colonies within %d jumps (empires you are at war with) - taken by invasion (troops > theirs, shield 0) or annexation:\n" % jumps
+        out += table([r[1] for r in enemy_rows], ["planet", "system", "jumps", "owner", "species", "pop", "troops", "shield", "defence", "seen", "annex", "pending"])
+        out += "\nDetails and requirements: `fo planet <id>`; estimate the fight: `fo simulate <system>`."
     out += "\nSystems you have not explored show no planets - send scouts. See `fo guide colonisation`."
     return out, data
+
+
+def colony_viability_warning(ship, planet):
+    """WARNING text when a colony ship would found a colony whose target population is <= 0 (it dies out)."""
+    try:
+        if ship.colonyCapacity <= 0 or not ship.speciesName:
+            return ""
+        mp = est_max_pop(planet, ship.speciesName)
+        if mp is None or mp > 0:
+            return ""
+        return ("WARNING: estimated target population of %s on %s is %s (environment %s): the new colony would SHRINK AND DIE OUT, "
+                "losing the ship. Pick a target with positive estimated pop in `fo targets`, or wait for growth techs (GRO_SUBTER_HAB, GRO_SYMBIOTIC_BIO ...). "
+                "Undo with `fo undo` / `fo move`." % (ship.speciesName, m.ref(planet.id), fnum(mp, 1), m.planet_env_for(planet.id, ship.speciesName)))
+    except Exception:
+        return ""
 
 
 def est_max_pop(planet, species_name):
@@ -2879,6 +3193,7 @@ def cmd_move(ctx, args):
     held_ = ctx.bridge.persist.get("held") or []
     if res and fid in held_ and sid != f.systemID:
         held_.remove(fid)
+        warn.append("NOTE: fleet %s was on hold (`fo hold`); this order ends the hold. If you undo the order, hold it again with `fo hold %d`." % (m.ref(fid), fid))
     expl_ = ctx.bridge.persist.get("explore") or []
     if res and fid in expl_:
         expl_.remove(fid)
@@ -2920,6 +3235,15 @@ def cmd_move(ctx, args):
         thr = system_threats(s_)
         if thr:
             warn.append("WARNING: armed hostiles at %s%s: %s." % (m.ref(s_), " (DESTINATION)" if s_ == sid else " (on the route; an obstructive/aggressive enemy stops and fights you there)", threats_text(thr, 4)))
+    try:
+        inb = inbound_threats(check)
+        for s_, rows in inb.items():
+            for _fid, txt in rows:
+                warn.append("WARNING: armed hostile on the way to %s%s: %s. Status lists it as THREAT; your fleet arrives in %s turn(s)%s."
+                            % (m.ref(s_), " (DESTINATION)" if s_ == sid else " (on your route)", txt, eta if s_ == sid else "<= %s" % eta,
+                               "" if fi.get("damage_per_bout", 0) > 0 else " - this fleet is UNARMED"))
+    except Exception:
+        pass
     if not m.me().hasExploredSystem(sid) and not any("(DESTINATION)" in w for w in warn):
         foes = [d_ for d_ in m.empires() if not d_["is_me"] and m.diplo_status(d_["id"]) == "war" and sid in m.supplied_systems(d_["id"])]
         if foes:
@@ -2932,7 +3256,7 @@ def cmd_move(ctx, args):
                 warn.append("  estimate if you fight there: " + _d["headline"] + "  (details: `fo simulate %d --with %d`)" % (sid, fid))
     except Exception:
         pass
-    if any(w.startswith("WARNING: armed") for w in warn):
+    if any(w.startswith(("WARNING: armed", "WARNING: armed hostile on the way")) for w in warn):
         warn.append("  your fleet: %s dmg/bout, %s HP, stance %s. Compare before going in (`fo fleet %d`); undo with `fo move %d %s`."
                     % (fnum(fi.get("damage_per_bout", 0)), fnum(fi.get("structure", 0)), fi["aggression"].replace("FLEET_", "").lower(), fid, fid,
                        prev_dest if prev_dest >= 0 and prev_dest != sid else (f.systemID if f.systemID >= 0 else start)))
@@ -3332,8 +3656,15 @@ def _sim_units(sid, with_fleets, against=(), inbound=True):
             notes.append("planet %s was never scanned: only its attack seen in combat (%s/bout) is used; its real defence/shield is UNKNOWN (probably much higher)" % (m.ref(pid), fnum(rec["dmg"])))
         elif m.partial_seen_turn(pid) < turn:
             flags["stale"] = max(flags["stale"], turn - m.partial_seen_turn(pid))
-            notes.append("planet %s: values REMEMBERED from turn %d; an undisturbed planet regrows defence and shield to its maximum (defence %s, shield %s)"
-                         % (m.ref(pid), m.partial_seen_turn(pid), fnum(m.cur(pl, M.maxDefense)), fnum(m.cur(pl, M.maxShield))))
+            mdef, msh = m.cur(pl, M.maxDefense), m.cur(pl, M.maxShield)
+            if mdef > pdef or msh > psh:
+                notes.append("planet %s: values REMEMBERED from turn %d (defence %s, shield %s then). An undisturbed planet regrows them, so the estimate assumes "
+                             "the remembered MAXIMUM (defence %s, shield %s); the owner may have raised the maximum since. Scout first for real numbers."
+                             % (m.ref(pid), m.partial_seen_turn(pid), fnum(pdef), fnum(psh), fnum(mdef), fnum(msh)))
+                pdef, psh = max(pdef, mdef), max(psh, msh)
+            else:
+                notes.append("planet %s: values REMEMBERED from turn %d (defence %s, shield %s = its known maximum); the owner may have raised them since"
+                             % (m.ref(pid), m.partial_seen_turn(pid), fnum(pdef), fnum(psh)))
         foes.append({"id": pid, "name": m.ref(pid), "kind": "planet", "pshield": psh, "pdef": pdef, "pcon": pcon,
                      "label": "natives" if owner < 0 else m.owner_label(owner), "troops": m.cur(pl, M.troops)})
     for x_ in mine + foes:
@@ -3439,7 +3770,7 @@ def simulate_combat(mine, foes, runs=300, bouts=4):
         acc["my_troops_left"] += sum(x_.get("troops", 0) for x_ in a if x_["kind"] == "ship" and x_["cur"] > 0)
         acc["my_wipe"] += 1 if all(x_["cur"] <= 0 for x_ in a if x_["kind"] == "ship") and any(x_["kind"] == "ship" for x_ in a) else 0
         acc["foe_wipe"] += 1 if all(x_["cur"] <= 0 for x_ in b) else 0
-        for x_ in b:
+        for x_ in list(b) + list(a):
             if x_["kind"] == "planet":
                 pa = planet_acc.setdefault(x_["id"], {"shield": 0.0, "defense": 0.0, "shield_zero": 0})
                 pa["shield"] += x_["pshield"]
@@ -3451,11 +3782,45 @@ def simulate_combat(mine, foes, runs=300, bouts=4):
     return out
 
 
+def detection_cover(sid):
+    """(best detection margin at system sid from my ships/planets: detection range - distance, list of detection-reducing fields there)."""
+    u = m.universe()
+    sy = u.getSystem(sid)
+    if not sy:
+        return None, []
+    best = None
+    objs = []
+    for fid in m.my_fleet_ids():
+        f = u.getFleet(fid)
+        if f:
+            objs.extend(u.getShip(x) for x in f.shipIDs)
+    objs.extend(u.getPlanet(x) for x in m.my_planet_ids())
+    for o in objs:
+        if not o:
+            continue
+        try:
+            r = m.cur(o, M.detection)
+        except Exception:
+            continue
+        d = math.hypot(o.x - sy.x, o.y - sy.y)
+        if best is None or r - d > best:
+            best = r - d
+    fields = []
+    try:
+        for f_ in m.fields_at(sy.x, sy.y):
+            if "detection" in f_.get("effect", "").lower() or f_["type"] in ("FLD_ION_STORM",):
+                fields.append(f_)
+    except Exception:
+        pass
+    return best, fields
+
+
 def combat_estimate(sid, with_fleets=(), against=(), inbound=True):
     """(text lines, data) of a combat estimate at a system, or (None, None) when there is nothing to fight."""
     mine, foes, notes, flags = _sim_units(sid, list(with_fleets), list(against), inbound)
     my_ships = [x_ for x_ in mine if x_["kind"] == "ship"]
-    if not my_ships or not foes:
+    my_planets_only = not my_ships and any(x_["kind"] == "planet" for x_ in mine) and any(x_["kind"] == "ship" for x_ in foes)
+    if not foes or not (my_ships or my_planets_only):
         return None, None
     r = simulate_combat(mine, foes)
 
@@ -3491,6 +3856,18 @@ def combat_estimate(sid, with_fleets=(), against=(), inbound=True):
     if unreliable:
         lines.append("  !! UNRELIABLE: part of the enemy data is %s. Treat the numbers below as a LOWER bound of the enemy's strength; scout first (`fo system %d` shows what is current)."
                      % (("%d turns old" % stale) if stale > 1 else "unknown (a planet that was never scanned)", sid))
+    try:
+        cover, dfields = detection_cover(sid)
+        blind = []
+        if dfields:
+            blind.append("the system lies inside %s (%s)" % (", ".join("%s [%d]" % (f_["name"], f_["id"]) for f_ in dfields), "; ".join(f_["effect"] for f_ in dfields)))
+        if cover is not None and cover < 0:
+            blind.append("none of your ships or planets has detection range reaching it now")
+        if blind:
+            unreliable = True
+            lines.append("  !! BLIND SPOT: %s - enemy ships there may be INVISIBLE to you and are not counted. Treat the enemy side as a lower bound." % "; ".join(blind))
+    except Exception:
+        pass
     lines += ["  you:   " + side_text(mine),
               "  enemy: %s - %s" % (", ".join(labels), side_text(foes)),
               "  damage that gets through shields, whole turn: you deal ~%s%s, you take ~%s%s" % (
@@ -3508,7 +3885,17 @@ def combat_estimate(sid, with_fleets=(), against=(), inbound=True):
             " and planet defence" if foe_planets else "", round(100 * r["foe_wipe"]), round(100 * r["my_wipe"])))
     else:
         lines.append("  chance all your ships die this turn: %d%%" % round(100 * r["my_wipe"]))
+    if my_planets_only:
+        lines[-1] = "  chance that every enemy ship is destroyed this turn: %d%% (you have no ships here: only your planet(s) fight)" % round(100 * r["foe_wipe"])
     chance_line = lines[-1].strip()
+    for x_ in [y_ for y_ in mine if y_["kind"] == "planet"]:
+        pr = r["planets"].get(x_["id"])
+        if pr:
+            lines.append("  your planet %s after this turn's fight: shield ~%s (now %s), defence ~%s (now %s); chance its shield is 0: %d%%. A planet cannot be destroyed; with "
+                         "shield 0 at the start of a later turn enemy troops can land (its troops now: %s%s)."
+                         % (x_["name"], fnum(pr["shield"], 0), fnum(x_["pshield"], 0), fnum(pr["defense"], 0), fnum(x_["pdef"], 0), int(round(100 * pr["shield_zero_chance"])),
+                            fnum(x_.get("troops", 0), 1), " - an outpost with 0 troops falls to any troop ship" if not x_.get("troops") else ""))
+
     for x_ in foe_planets:
         pr = r["planets"].get(x_["id"])
         if not pr:
@@ -3787,10 +4174,11 @@ def auto_explore(bridge, only=None, ctx=None):
             if sid in taken:
                 n_taken += 1
                 continue
-            is_hostile = sid in enemy_sup
             path, dist = m.route(start, sid)
             if not path or len(path) < 2:
                 continue
+            # a destination inside enemy supply, or a route through it (enemy supply can blockade and hides defenders)
+            is_hostile = sid in enemy_sup or any(s_ in enemy_sup for s_ in path[1:-1])
             fuel_needed = sum(1 for s_ in path[:-1] if s_ not in sup)
             bad = [s_ for s_ in path[1:] if danger(s_)]
             if is_hostile and fid not in bold_lst:
@@ -3838,8 +4226,13 @@ def auto_explore(bridge, only=None, ctx=None):
                 ctx.record("auto-explore: fleet %s returns to supply at %s to refuel (fuel %s)" % (m.ref(fid), m.ref(home[1]), fnum(fuel)), res, key=("move", fid))
                 notes.append("fleet %s is low on fuel (%s of %s) and returns to %s to refuel, then continues exploring" % (m.ref(fid), fnum(fuel), fnum(max_fuel), m.ref(home[1])))
             else:
-                notes.append("fleet %s waits at %s for fuel (%s; +0.1 per turn outside supply): no unexplored system or supplied system is within its fuel range"
-                             % (m.ref(fid), m.ref(start), fnum(fuel)))
+                hc = home_cost.get(start)
+                notes.append("fleet %s waits at %s with fuel %s of %s (+0.1 per turn outside supply): %s%s Options: `fo explore %d --one-way` (explore on without keeping "
+                             "fuel to come back), `fo explore %d --off` and park it, or `fo scrap`."
+                             % (m.ref(fid), m.ref(start), fnum(fuel), fnum(max_fuel),
+                                ("your supply network is %d jump(s) away, more than its fuel allows (or the way is guarded); " % hc) if hc is not None else "no route back to your supply is known; ",
+                                ("%d unexplored system(s) are within reach but skipped to keep fuel for the way back." % n_reserve) if n_reserve else "no unexplored system is within its fuel range.",
+                                fid, fid))
             continue
         if moving:
             continue
@@ -3850,10 +4243,11 @@ def auto_explore(bridge, only=None, ctx=None):
             continue
         lst.remove(fid)
         if n_danger:
-            why = "the remaining unexplored systems are behind armed hostiles at %s" % ", ".join(m.ref(s_) for s_ in guarded[:4])
+            why = "the remaining unexplored systems are behind armed hostiles at %s%s" % (", ".join(m.ref(s_) for s_ in guarded[:4]), " and more" if len(guarded) > 4 else "")
         elif hostile:
-            why = ("the %d remaining unexplored system(s) are inside the supply range of empires you are at war with (%s), where scouts get shot; %s"
-                   % (len(hostile), ", ".join(m.ref(s_) for s_ in hostile[:4]),
+            why = ("the %d remaining unexplored system(s) lie inside, or can only be reached through, the supply range of empires you are at war with (%s%s), "
+                   "where scouts get blockaded and shot; %s"
+                   % (len(hostile), "e.g. " if len(hostile) > 4 else "", ", ".join(m.ref(s_) for s_ in hostile[:4]),
                       ("`fo explore %d --bold` sends it there anyway" % fid) if hostile_ok else
                       "--bold would not help either (known armed hostiles block the way, or the fuel does not reach); `fo move %d <system>` sends it at your own risk" % fid))
         elif n_reserve:
@@ -4037,6 +4431,9 @@ def cmd_colonize(ctx, args):
             m.ref(shid), kind, m.ref(pid), s.fleetID)
         if hidden:
             txt += "\nWARNING: " + hidden
+        vw = colony_viability_warning(s, p)
+        if vw:
+            txt += "\n" + vw
         return txt
     if hidden:
         ctx.warnings.append(hidden)
@@ -4060,6 +4457,9 @@ def cmd_colonize(ctx, args):
             if s.colonyCapacity > 0:
                 env = m.planet_env_for(pid, s.speciesName)
                 extra = " Environment for %s: %s." % (s.speciesName, env)
+                vw = colony_viability_warning(s, p)
+                if vw:
+                    extra += "\n" + vw
             return "OK: ship %s will establish %s %s on %s next turn.%s%s" % (m.ref(shid), "an" if kind[0] in "aeiou" else "a", kind, m.ref(pid), extra,
                                                                              "\n  (this replaces the ship's earlier order of this turn: %s)" % "; ".join(replaced) if replaced else "")
         errs.append(colonize_failure_reason(s, p))
@@ -4088,8 +4488,8 @@ def stealth_block(p):
     except Exception:
         return ""
     if st_ > det:
-        return "its stealth %s is above your detection strength %s, so you cannot see it even from the same system, and a planet you cannot see can be neither settled nor invaded (research detection techs SPY_DETECT_*)" % (
-            fnum(st_), fnum(det))
+        return "its stealth %s is above your detection strength %s, so you cannot see it even from the same system, and a planet you cannot see can be neither settled nor invaded (%s)" % (
+            fnum(st_), fnum(det), detect_tech_hint(st_))
     return ""
 
 
@@ -4244,8 +4644,9 @@ def cmd_invade(ctx, args):
             errs.append("planet shield is %s; it must be 0 (shoot it down with armed ships in an earlier turn's combat)" % fnum(m.cur(p, M.shield)))
         if m.visibility(pid) not in ("partial", "full"):
             errs.append("you cannot see the planet this turn (visibility: %s), and a planet you cannot see cannot be invaded: you need a ship or planet with detection range "
-                        "reaching it AND an empire detection strength (yours: %s) above the planet's stealth (%s) - research SPY_DETECT_* techs if it is too low"
-                        % (m.visibility(pid), fnum(my_detection_strength()), fnum(m.cur(p, M.stealth)) if m.cur(p, M.stealth) < 60000 else "unknown"))
+                        "reaching it AND an empire detection strength (yours: %s) above the planet's stealth (%s)%s"
+                        % (m.visibility(pid), fnum(my_detection_strength()), fnum(m.cur(p, M.stealth)) if m.cur(p, M.stealth) < 60000 else "unknown",
+                           " - " + detect_tech_hint(m.cur(p, M.stealth)) if my_detection_strength() <= m.cur(p, M.stealth) < 60000 else ""))
         if p.unowned and not p.speciesName and not combat_owner(pid):
             errs.append("the planet is empty and unowned: use an outpost or colony ship instead")
         errs = [e_ for e_ in errs if not e_.endswith(": rejected")] or errs
@@ -4279,6 +4680,17 @@ def cmd_invade(ctx, args):
         msg += "\nWARNING: the planet's shield is up (%s) - the invasion will FAIL. Troops land at the very start of turn processing, before this turn's combat, so the shield must already be 0 now." % fnum(m.cur(p, M.shield))
     else:
         msg += "\n  (troops land at the start of turn processing, before movement and combat: the troops and shield shown are what they will meet)"
+    try:
+        in_grp = any(p.systemID in g for g in supply_groups())
+        if not in_grp:
+            owners = [d_["id"] for d_ in m.empires() if not d_["is_me"] and p.systemID in m.supplied_systems(d_["id"])]
+            msg += ("\nNOTE: %s is outside your supply network%s. After capture it starts unconnected: about -10 stability ('not connected to the empire capital'), "
+                    "its production cannot reach your other planets, and it cannot be defended by supply/repair. A captured planet adds its own supply range "
+                    "a turn later, which may or may not win the system back%s."
+                    % (m.ref(p.systemID), " (supplied by %s now)" % ", ".join(m.owner_label(x) for x in owners) if owners else "",
+                       "; the other empire's range there is stronger while it keeps planets nearby" if owners else ""))
+    except Exception:
+        pass
     msg += "\nThe result is reported in next turn's status."
     return msg
 
@@ -4507,12 +4919,53 @@ def annex_requirements(pid):
         missing = diag["missing"] or missing
     if not missing:
         missing.append("it was conquered/annexed/colonised last turn, has rebel troops, or its system is not supply-CONNECTED to one of your established planets")
+    txt = annex_cost_breakdown(pid)
+    return "Missing: " + "; ".join(missing) + "." + (" " + txt if txt else "") + " Requirements: `fo help annex`."
+
+
+def species_opinion(species, empire_id):
     try:
-        op = fo.speciesOpinionOfEmpire(p.speciesName, me)
-        txt = " Opinion of %s about your empire: %s (target %s); a better opinion lowers the cost." % (p.speciesName, fnum(op[0], 1), fnum(op[1], 1))
+        return float(fo.speciesOpinionOfEmpire(species, empire_id)[0])
     except Exception:
-        txt = ""
-    return "Missing: " + "; ".join(missing) + "." + txt + " Requirements: `fo help annex`."
+        return None
+
+
+OPINION_HELP = ("Opinion of a species about an empire moves at most 1 per turn toward a target the server computes (clients cannot see the "
+                "target): policies the species likes raise it, disliked ones lower it; founding colonies of it raises it; invading its planets "
+                "and losing/destroying its ships lower it. It matters for annexation: the annex cost is multiplied by "
+                "base^(owner's opinion - your opinion), so a higher opinion of YOU makes its planets cheaper to annex.")
+
+
+def annex_cost_breakdown(pid):
+    """One line explaining the engine's default annexation cost for planet pid (Species.cpp DefaultAnnexationCost)."""
+    try:
+        p = m.universe().getPlanet(pid)
+        cost = fo.annexationCost(pid)
+        if not p or not p.speciesName or cost is None or cost < 0:
+            return ""
+        pop = m.cur(p, M.population)
+        stab = m.cur(p, M.happiness)
+        scal = rule_value("RULE_ANNEX_COST_SCALING", None)
+        ob = rule_value("RULE_ANNEX_COST_OPINION_EXP_BASE", None)
+        sb = rule_value("RULE_ANNEX_COST_STABILITY_EXP_BASE", None)
+        mn = rule_value("RULE_ANNEX_COST_MINIMUM", 0.0)
+        mine = species_opinion(p.speciesName, m.my_id()) or 0.0
+        owner_op = 0.0 if p.unowned else (species_opinion(p.speciesName, p.owner) or 0.0)
+        if not all(isinstance(x, float) for x in (scal, ob, sb)):
+            return "Annex cost %s IP. %s" % (fnum(cost, 1), OPINION_HELP)
+        core = scal * pop * (ob ** (owner_op - mine)) * (sb ** stab)
+        rest = cost - core
+        parts = ["pop %s x %s" % (fnum(pop, 1), fnum(scal, 2)),
+                 "x [%s^(%s's opinion of the owner %s - its opinion of you %s) = %s]" % (fnum(ob, 2), p.speciesName, fnum(owner_op, 1), fnum(mine, 1), fnum(ob ** (owner_op - mine), 2)),
+                 "x [%s^(planet stability %s) = %s]" % (fnum(sb, 2), fnum(stab, 1), fnum(sb ** stab, 2))]
+        txt = "Annex cost %s IP = %s" % (fnum(cost, 1), " ".join(parts))
+        if abs(rest) >= 0.5:
+            txt += " + %s for buildings on it" % fnum(rest, 1) if cost > mn + 0.01 else " (raised to the minimum %s)" % fnum(mn, 1)
+        txt += (". Cost changes when population, stability or opinions change (opinion moves up to 1 per turn; liked policies raise "
+                "%s's opinion of you, disliked ones lower it; see `fo species %s`)." % (p.speciesName, p.speciesName))
+        return txt
+    except Exception:
+        return ""
 
 
 @command("scrap", "scrap <ship|building>", "scrap a ship or building (takes effect next turn)", "Ships and fleets", mutating=True)
@@ -4858,6 +5311,11 @@ def research_add(ctx, args):
             lines.append("NOT QUEUED: %s (the game refused; it may not be researchable)." % named(name))
             continue
         i, el = by[name]
+        if not touched and pos is not None and i > pos:
+            pre_ = [tn for tn in order[:-1] if tn in by and by[tn][0] >= pos]
+            lines.append("No change: %s stays at position %d, it cannot move to %d because its unresearched prerequisite(s) %s must come first (they occupy the places before it)."
+                         % (named(name), i, pos, ", ".join("%s at %d" % (tn, by[tn][0]) for tn in pre_) or "-"))
+            continue
         if not touched:
             lines.append("No change: %s is already at position %d of the research queue%s." % (
                 named(name), i, "" if pos is None and not front else (" (the last position; the queue has %d techs)" % len(rq)) if i == len(rq) - 1 and (pos or 0) >= i else ""))
@@ -5284,7 +5742,10 @@ def cmd_production(ctx, args):
         raise UsageError("unknown production subcommand %r. See `fo production --help`." % args[0])
     pq = m.production_queue()
     res = m.resources()
-    lines = ["Production: %s PP/turn, %s allocated%s" % (fnum(res["pp"], 2), fnum(res["pp_spent"], 2), "" if res["pp"] - res["pp_spent"] < 0.05 else " (%s WASTED - queue more items)" % fnum(res["pp"] - res["pp_spent"], 2))]
+    wl = pp_waste_lines() if res["pp"] - res["pp_spent"] >= 0.05 else []
+    lines = ["Production: %s PP/turn, %s allocated%s" % (fnum(res["pp"], 2), fnum(res["pp_spent"], 2), "" if res["pp"] - res["pp_spent"] < 0.05 else
+                                                       " (%s WASTED%s)" % (fnum(res["pp"] - res["pp_spent"], 2), ":" if wl else " - queue more items"))]
+    lines += wl
     if not pq:
         lines.append("  (queue is empty)")
     for el in pq:
@@ -5755,7 +6216,10 @@ def cmd_design_create(ctx, args):
         act = design_actual(info)
         extra = ""
         if info["troops"]:
-            extra += ", troop capacity %s (base; x species troop modifier of the planet that builds it)" % fnum(info["troops"])
+            sp_ = info.get("measured_for_species")
+            extra += (", troop capacity %s when built by %s crew (your capital's species; this already includes that species' troop skill - "
+                      "other species give other numbers, `fo production options <planet>` shows them per planet)" % (fnum(info["troops"]), sp_)
+                      if sp_ else ", troop capacity %s (base, before the troop skill of the species that builds it)" % fnum(info["troops"]))
         if info["can_colonize"]:
             extra += ", colony capacity %s" % fnum(info["colony_capacity"]) if info["colony_capacity"] else ", outpost pod"
         txt = "OK: design %s created with id [design %d] (%s): %s, HP %s, speed %s%s, cost %s PP. Build with: fo build-ship %d [<planet>]" % (
@@ -5869,7 +6333,7 @@ def cmd_policy(ctx, args):
     p = fo.getPolicy(name)
     e = m.me()
     lines = [
-        "Policy %s | category %s | adoption cost %s IP (one-time) | %s" % (named(name), p.category, fnum(p.adoptionCost(), 2), "ADOPTED (since turn %s)" % e.turnPolicyAdopted(name) if e.policyAdopted(name) else ("unlocked" if e.policyAvailable(name) else "not yet unlocked")),
+        "Policy %s | category %s | adoption cost %s IP (one-time) | %s" % (named(name), p.category, fnum(p.adoptionCost(), 2), "ADOPTED (since turn %s)" % e.turnPolicyAdopted(name) if e.policyAdopted(name) else ("unlocked" if e.policyAvailable(name) else "not yet unlocked - " + unlock_hint(name))),
         "  summary: " + t.udesc(p.shortDescription),
         "  description: " + t.udesc(p.description),
     ]
@@ -6207,7 +6671,21 @@ def cmd_species(ctx, args):
     name = resolve_key(args[0], names, "species")
     sp = fo.getSpecies(name)
     lines = ["Species %s | can colonize: %s | can build ships: %s" % (named(name), "yes" if sp.canColonize else "no", "yes" if sp.canProduceShips else "no")]
-    lines.append("  traits: " + (", ".join(skill_tags(sp)) or "average in everything"))
+    wf = rule_value("RULE_SHIP_WEAPON_DAMAGE_FACTOR", 6.0)
+    wf = wf if isinstance(wf, float) else 6.0
+    st_ = t.stringtable()
+    tags_ = traits.gameplay_tags(sp)
+    trait_rows = []
+    lines.append("  traits (everything not listed is average):" if tags_ else "  traits: average in everything")
+    for tag in tags_:
+        eff = traits.effect_text(tag, wf)
+        pd = ""
+        for k_ in traits.desc_keys(tag):
+            if k_ in st_ and st_[k_]:
+                pd = k_
+                break
+        trait_rows.append({"trait": tag, "effect": eff, "pedia": pd or None})
+        lines.append("    %s: %s%s" % (tag, eff or "(no direct numbers known)", " [fo pedia %s]" % pd if pd else ""))
     envs = {}
     for pt in ("swamp", "toxic", "inferno", "radiated", "barren", "tundra", "desert", "terran", "ocean", "asteroids", "gasGiant"):
         env = m.enum_name(sp.getPlanetEnvironment(getattr(fo.planetType, pt)))
@@ -6220,16 +6698,26 @@ def cmd_species(ctx, args):
     lines.append("  dislikes: " + (", ".join(named(x) for x in sp.dislikes) or "-"))
     try:
         op = fo.speciesOpinionOfEmpire(name, m.my_id())
-        lines.append("  opinion of your empire: %s (target %s)" % (fnum(op[0], 2), fnum(op[1], 2)))
+        lines.append("  opinion of your empire: %s. %s" % (fnum(op[0], 2), OPINION_HELP))
     except Exception:
         pass
-    lines.append("  description: " + t.udesc(sp.description, 900))
+    lines.append("  description: " + t.udesc(sp.description, 4000))
+    try:
+        if name + "_GAMEPLAY_DESC" in st_:
+            lines.append("  gameplay notes: " + t.udesc(name + "_GAMEPLAY_DESC", 4000))
+    except Exception:
+        pass
     sdata = {"species": name, "can_colonize": bool(sp.canColonize), "can_produce_ships": bool(sp.canProduceShips), "traits": skill_tags(sp),
-             "environments": envs, "foci": list(sp.foci), "likes": list(sp.likes), "dislikes": list(sp.dislikes)}
+             "environments": envs, "foci": list(sp.foci), "likes": list(sp.likes), "dislikes": list(sp.dislikes),
+             "trait_effects": trait_rows, "description": t.udesc(sp.description, 100000)}
     return "\n".join(lines), sdata
 
 
 def skill_tags(sp):
+    return [x for x in traits.gameplay_tags(sp) if not x.startswith("AVERAGE_")]
+
+
+def _old_skill_tags(sp):
     out = []
     for tag in sp.tags:
         for q in ("GREAT_", "GOOD_", "BAD_", "VERY_BAD_", "ULTIMATE_", "NO_", "AVERAGE_"):
@@ -6363,13 +6851,19 @@ def cmd_guide(ctx, args):
         return text
     topic = " ".join(args).lower()
     sections = re.split(r"(?m)^(?=## )", text)
-    hits = [s for s in sections if topic in s.split("\n", 1)[0].lower()]
+    titles = [s.split("\n", 1)[0].lstrip("# ").strip() for s in sections if s.startswith("## ")]
+    hits = [s for s in sections if s.startswith("## ") and topic in s.split("\n", 1)[0].lower()]
+    note = ""
     if not hits:
-        hits = [s for s in sections if topic in s.lower()]
+        body = sorted([s for s in sections if s.startswith("## ") and topic in s.lower()], key=lambda s: -s.lower().count(topic))
+        if body:
+            hits = body[:2]
+            note = ("(no section title contains %r; showing the %d section(s) that mention it most%s. All sections: %s)\n\n"
+                    % (topic, len(hits), "; it is also mentioned in: " + "; ".join(b.split("\n", 1)[0].lstrip("# ").strip() for b in body[2:8]) if len(body) > 2 else "",
+                       "; ".join(titles)))
     if not hits:
-        titles = [s.split("\n", 1)[0].lstrip("# ").strip() for s in sections if s.startswith("## ")]
         raise CommandError("no guide section about %r. Sections: %s" % (topic, "; ".join(titles)))
-    return "\n".join(h.rstrip() + "\n" for h in hits)
+    return note + "\n".join(h.rstrip() + "\n" for h in hits)
 
 
 @command("rules", "rules", "game rules and galaxy setup of this game", "Reference")

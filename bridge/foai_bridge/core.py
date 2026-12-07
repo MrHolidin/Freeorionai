@@ -356,6 +356,8 @@ class Bridge:
 
                 importlib.reload(textutil)
                 importlib.reload(model)
+                from . import traits
+                importlib.reload(traits)
                 importlib.reload(commands)
                 resp = {"ok": True, "out": "bridge modules reloaded"}
             else:
