@@ -103,7 +103,7 @@ jobs:
         run: |
           mkdir -p out
           g=$(ls -d games/bench-* 2>/dev/null | head -1)
-          [ -n "$g" ] && tar czf out/logs.tgz -C "$g" game.json server.out freeoriond.log ai-logs 2>/dev/null || true
+          [ -n "$g" ] && tar czf out/logs.tgz -C "$g" game.json server.out freeoriond.log ai-logs replay 2>/dev/null || true
           [ -n "$ARTIFACT" ] || echo "ARTIFACT=bench-$(echo "${{ matrix.variant }}" | tr '+:' '__')-${{ matrix.aggression }}-${{ matrix.seed }}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         if: always()

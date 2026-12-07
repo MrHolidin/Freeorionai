@@ -93,9 +93,30 @@ def latest_turn(gdir):
     return int(os.path.basename(snaps[-1])[5:9]) if snaps else 0
 
 
-def empire_stats(snap, variant_of=None):
-    """Per empire: populated planets, outposts, PP, RP, techs, score, from a replay snapshot."""
+SPEND_CATEGORIES = ("warships", "troops", "outposts", "colony_ships", "colony_buildings", "buildings", "defense", "scouts")
+
+
+def item_category(kind, name):
+    """Production queue item -> spending category (AI design names: Warship/Harpy/..., Outpost Ship/Outposter, ...)."""
+    name = (name or "").lower()
+    if kind == "BT_BUILDING":
+        return "colony_buildings" if name.startswith("bld_col_") else "buildings"
+    if kind != "BT_SHIP":
+        return "buildings"
+    for key, cat in (("outpost", "outposts"), ("colony", "colony_ships"), ("seeder", "colony_ships"),
+                     ("troop", "troops"), ("invader", "troops"), ("assault", "troops"), ("scout", "scouts"),
+                     ("comsat", "defense"), ("starbase", "defense"), ("decoy", "defense")):
+        if key in name:
+            return cat
+    return "warships"
+
+
+def empire_stats(snap, variant_of=None, first_snap=None, spend=None):
+    """Per empire: populated planets, outposts, PP, RP, techs, warships, score, from a replay snapshot.
+    first_snap (turn 1) gives the starting capital; spend: empire id -> {category: PP spent so far}."""
     out = {}
+    first_capital = {e["id"]: e.get("capital") for e in (first_snap or {}).get("empires", [])}
+    owner_of = {p["id"]: p.get("owner") for p in snap["planets"]}
     for e in snap["empires"]:
         eid = e["id"]
         populated = outposts = 0
@@ -112,7 +133,21 @@ def empire_stats(snap, variant_of=None):
         rp = e.get("rp") or 0.0
         dead = bool(e.get("eliminated")) or (populated + outposts == 0)
         score = 0.0 if dead else 10 * populated + 3 * outposts + 2 * pp + rp
-        ships = sum(len(f.get("ships") or []) for f in snap.get("fleets", []) if f.get("owner") == eid and not f.get("monster"))
+        ships = warships = 0
+        attack = hp = 0.0
+        for f in snap.get("fleets", []):
+            if f.get("owner") != eid or f.get("monster"):
+                continue
+            for sh in f.get("ships") or []:
+                ships += 1
+                a = (sh.get("attack") or 0.0) + (sh.get("fighter_attack") or 0.0)
+                if a > 0:
+                    warships += 1
+                    attack += a
+                    hp += (sh.get("max_hp") or 0.0) + 3 * (sh.get("shield") or 0.0)
+        cap0 = first_capital.get(eid)
+        capital_lost = bool(cap0 is not None and cap0 >= 0 and owner_of.get(cap0) != eid)
+        sp = (spend or {}).get(eid) or {}
         out[str(eid)] = {
             "name": e.get("name"),
             "player": e.get("player"),
@@ -122,12 +157,43 @@ def empire_stats(snap, variant_of=None):
             "pop": round(pop, 1),
             "pp": round(pp, 1),
             "rp": round(rp, 1),
+            "ip": round(e.get("ip") or 0.0, 1),
+            "ip_stockpile": round(e.get("ip_stockpile") or 0.0, 1),
             "techs": e.get("techs") if isinstance(e.get("techs"), int) else len(e.get("tech_list") or []),
             "ships": ships,
+            "warships": warships,
+            # fleet strength ~ sqrt(total attack x total structure) of armed ships (Lanchester-style, linear in ship count)
+            "mil": round((attack * hp) ** 0.5, 1),
+            "capital_lost": capital_lost,
             "eliminated": dead,
             "score": round(score, 1),
+            "spend": {k: round(sp.get(k, 0.0), 1) for k in SPEND_CATEGORIES},
         }
     return out
+
+
+def accumulate_spending(gdir, upto, acc=None, done=None):
+    """Adds PP allocated per empire and category from replay turns not yet in `done` up to `upto`."""
+    acc = {} if acc is None else acc
+    done = set() if done is None else done
+    for t in range(1, upto + 1):
+        if t in done:
+            continue
+        done.add(t)
+        path = turn_file(gdir, t)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path) as f:
+                snap = json.load(f)
+        except Exception:
+            continue
+        for e in snap.get("empires", []):
+            d = acc.setdefault(e["id"], {})
+            for item in e.get("production_detail") or []:
+                cat = item_category(item.get("kind"), item.get("name"))
+                d[cat] = d.get(cat, 0.0) + (item.get("pp") or 0.0)
+    return acc, done
 
 
 def stop(proc):
@@ -155,7 +221,7 @@ def cmd_run(argv):
     ap.add_argument("--players", type=int, default=6, help="number of empires (default 6)")
     ap.add_argument("--stars", type=int, default=90, help="number of star systems (default 90)")
     ap.add_argument("--aggression", choices=fg.AGGRESSIONS, default="maniacal")
-    ap.add_argument("--checkpoints", default="25,50,75,100", help="turns to record (default 25,50,75,100; capped at --turns)")
+    ap.add_argument("--checkpoints", default="25,50,75,100,125,150", help="turns to record (default 25,50,75,100,125,150; capped at --turns)")
     ap.add_argument("--timeout", type=int, default=0, help="seconds before giving up (default 300 + 30 per turn)")
     ap.add_argument("--out", help="also write the summary JSON here")
     a = ap.parse_args(argv)
@@ -242,13 +308,19 @@ def cmd_run(argv):
         "seconds": round(elapsed), "species": meta["species"], "checkpoints": {},
         "mixed": mixed, "alt_patches": "+".join(patches) if mixed else None, "alt_players": alt_players,
     }
+    first_snap = None
+    if os.path.exists(turn_file(gdir, 1)):
+        with open(turn_file(gdir, 1)) as f:
+            first_snap = json.load(f)
+    spend, done = {}, set()
     for t in checkpoints:
         path = turn_file(gdir, t)
         if not os.path.exists(path):
             continue
         with open(path) as f:
             snap = json.load(f)
-        emp = empire_stats(snap, variant_of)
+        spend, done = accumulate_spending(gdir, t, spend, done)
+        emp = empire_stats(snap, variant_of, first_snap, spend)
         scores = [e["score"] for e in emp.values()]
         summary["checkpoints"][str(t)] = {"empires": emp, "mean_score": round(statistics.mean(scores), 1) if scores else 0}
     for path in [os.path.join(gdir, "summary.json")] + ([a.out] if a.out else []):
@@ -262,7 +334,7 @@ def cmd_run(argv):
 
 
 FIELDS = [("score", "score"), ("populated", "populated"), ("outposts", "outposts"), ("pp", "PP"), ("rp", "RP"),
-          ("techs", "techs"), ("ships", "ships")]
+          ("techs", "techs"), ("ships", "ships"), ("warships", "warships"), ("mil", "fleet str.")]
 
 
 def mean(xs):
@@ -284,20 +356,36 @@ def load_runs(patterns):
 
 
 def table_rows(groups, t, base_key):
-    """groups: key -> list of empire dicts at turn t. Prints rows and differences to base_key."""
-    print("| | " + " | ".join(h for _, h in FIELDS) + " | eliminated |")
-    print("|---|" + "---|" * (len(FIELDS) + 1))
+    """groups: key -> list of empire dicts at turn t. Prints rows and differences to base_key, then PP shares."""
+    print("| | " + " | ".join(h for _, h in FIELDS) + " | capital lost | eliminated |")
+    print("|---|" + "---|" * (len(FIELDS) + 2))
     rows = {}
     for key, emps in groups.items():
         if not emps:
             continue
-        rows[key] = {k: mean([e[k] for e in emps]) for k, _ in FIELDS}
+        rows[key] = {k: mean([e[k] for e in emps if k in e]) for k, _ in FIELDS}
         dead = sum(1 for e in emps if e["eliminated"])
-        print("| %s | " % key + " | ".join("%.1f" % rows[key][k] for k, _ in FIELDS) + " | %d of %d |" % (dead, len(emps)))
+        lost = sum(1 for e in emps if e.get("capital_lost"))
+        print("| %s | " % key + " | ".join("%.1f" % rows[key][k] for k, _ in FIELDS)
+              + " | %d of %d | %d of %d |" % (lost, len(emps), dead, len(emps)))
     if base_key in rows:
         for key in rows:
             if key != base_key:
-                print("| %s - %s | " % (key, base_key) + " | ".join("%+.1f" % (rows[key][k] - rows[base_key][k]) for k, _ in FIELDS) + " | |")
+                print("| %s - %s | " % (key, base_key) + " | ".join("%+.1f" % (rows[key][k] - rows[base_key][k]) for k, _ in FIELDS) + " | | |")
+    shares = {}
+    for key, emps in groups.items():
+        tot = {c: sum((e.get("spend") or {}).get(c, 0.0) for e in emps) for c in SPEND_CATEGORIES}
+        allpp = sum(tot.values())
+        if allpp > 0:
+            shares[key] = (allpp / len(emps), {c: 100.0 * v / allpp for c, v in tot.items()})
+    if shares:
+        print()
+        print("PP spent up to turn %d (per empire) and shares, %%:" % t)
+        print()
+        print("| | PP spent | " + " | ".join(SPEND_CATEGORIES) + " |")
+        print("|---|---|" + "---|" * len(SPEND_CATEGORIES))
+        for key, (per_emp, sh) in shares.items():
+            print("| %s | %.0f | " % (key, per_emp) + " | ".join("%.0f" % sh[c] for c in SPEND_CATEGORIES) + " |")
 
 
 def cmd_report(argv):
