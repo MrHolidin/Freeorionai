@@ -92,8 +92,34 @@ def server_pid(gdir):
         return None
 
 
-def free_port_pair():
+def free_port_pair(name=None):
+    """A free port pair, claimed for `name` under a lock: games started at the same moment must not pick the same
+    pair (the check below only sees ports whose server already runs)."""
+    import fcntl
+
+    os.makedirs(GAMES_DIR, exist_ok=True)
+    with open(os.path.join(GAMES_DIR, ".ports.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        claims_path = os.path.join(GAMES_DIR, ".port_claims.json")
+        try:
+            with open(claims_path) as f:
+                claims = json.load(f)
+        except Exception:
+            claims = {}
+        now = time.time()
+        claims = {k: v for k, v in claims.items() if now - v.get("ts", 0) < 300}  # a server binds within seconds
+        taken = {int(k) for k, v in claims.items() if v.get("game") != name}
+        base = _first_free_pair(taken)
+        claims[str(base)] = {"game": name, "ts": now}
+        with open(claims_path, "w") as f:
+            json.dump(claims, f)
+        return base
+
+
+def _first_free_pair(taken):
     for base in range(12400, 13400, 2):
+        if base in taken:
+            continue
         ok = True
         for port, kind in ((base, socket.SOCK_STREAM), (base + 1, socket.SOCK_DGRAM)):
             s = socket.socket(socket.AF_INET, kind)
@@ -314,7 +340,7 @@ def cmd_new(argv):
         "monsters": a.monsters,
         "species": species,
         "empire_names": {"1": a.empire_name} if a.empire_name else {},
-        "port": free_port_pair(),
+        "port": free_port_pair(name),
     }
     with open(os.path.join(gdir, "game.json"), "w") as f:
         json.dump(meta, f, indent=1)
@@ -527,7 +553,7 @@ def cmd_resume(argv):
     if not sv:
         print("No autosave found to resume from.")
         return 1
-    meta["port"] = free_port_pair()
+    meta["port"] = free_port_pair(meta["name"])
     with open(os.path.join(gdir, "game.json"), "w") as f:
         json.dump(meta, f, indent=1)
     proc = launch(gdir, meta, load_file=sv)
