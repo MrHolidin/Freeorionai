@@ -1,0 +1,6 @@
+# local builds, FreeOrion sources and played games are not part of the repository
+build/
+src/
+games/
+__pycache__/
+*.pyc

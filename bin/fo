@@ -1,0 +1,156 @@
+#!/usr/bin/python3.12
+"""fo - command line interface for playing FreeOrion through the FOAI bridge.
+
+Usage: fo [--game NAME] [--player AI_1] [--json] <command> [args...]
+Run `fo help` for the list of commands.
+"""
+import json
+import os
+import socket
+import sys
+
+FOAI_HOME = os.environ.get("FOAI_HOME", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+GAMES_DIR = os.path.join(FOAI_HOME, "games")
+
+
+def main():
+    argv = sys.argv[1:]
+    game = os.environ.get("FOAI_GAME", "current")
+    player = os.environ.get("FOAI_PLAYER", "AI_1")
+    timeout = float(os.environ.get("FOAI_TIMEOUT", "900"))
+    as_json = False
+    while argv and argv[0].startswith("--"):
+        if argv[0] == "--game" and len(argv) > 1:
+            game = argv[1]
+            argv = argv[2:]
+        elif argv[0] == "--player" and len(argv) > 1:
+            player = argv[1]
+            argv = argv[2:]
+        elif argv[0] == "--timeout" and len(argv) > 1:
+            timeout = float(argv[1])
+            argv = argv[2:]
+        elif argv[0] == "--json":
+            as_json = True
+            argv = argv[1:]
+        else:
+            break
+    if not argv:
+        argv = ["help"]
+    # --json is also accepted right after the command name or as the last argument
+    if len(argv) > 1 and argv[0] not in ("py", "chat", "notes", "rename") and (argv[-1] == "--json" or argv[1] == "--json"):
+        as_json = True
+        argv.remove("--json")
+    run_dir = os.path.realpath(os.path.join(GAMES_DIR, game))
+    sock_path = os.path.join(run_dir, player + ".sock")
+    req = {"argv": argv, "json": as_json}
+
+    def emit(ok, text, data=None, code=None):
+        if as_json:
+            doc = {"ok": bool(ok)}
+            if data is not None:
+                doc["data"] = data
+            doc["text" if ok else "error"] = text
+            text = json.dumps(doc, ensure_ascii=False, indent=1, default=str)
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return code if code is not None else (0 if ok else 1)
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(10.0)
+        s.connect(sock_path)
+    except OSError as e:
+        return emit(False, explain_no_connection(run_dir, player, sock_path, e, game), code=3)
+    try:
+        s.sendall(json.dumps(req).encode("utf-8") + b"\n")
+        s.settimeout(timeout)
+        data = b""
+        while True:
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                break
+            data += chunk
+    except socket.timeout:
+        return emit(
+            False,
+            "TIMEOUT: no answer from the game after %d s. The server may still be processing the turn "
+            "(other empires are thinking). Run `fo wait` to keep waiting." % timeout,
+            code=3,
+        )
+    except OSError:
+        data = b""
+    finally:
+        s.close()
+    if not data:
+        text = (
+            "ERROR: the game client died while executing `fo %s` (connection closed without an answer). This is a bug in the\n"
+            "interface or the game. To continue: `fo-game resume %s` restarts the game from the latest autosave (the start of\n"
+            "this turn or the one before; orders issued since then are lost). Avoid repeating the same command."
+            % (" ".join(argv), os.path.basename(run_dir))
+        )
+        log_crash(run_dir, player, argv, text)
+        return emit(False, text, code=3)
+    resp = json.loads(data.decode("utf-8"))
+    out = resp.get("out", "")
+    code = resp.get("code")
+    if code is None and not resp.get("ok"):
+        head = out[:200]
+        if "unknown command" in head or "unknown option" in head or head.startswith("ERROR: usage") or "needs a value" in head:
+            code = 2
+    return emit(resp.get("ok"), out, resp.get("data"), code)
+
+
+def log_crash(run_dir, player, argv, text):
+    """The bridge could not log the command that killed it, so the client does."""
+    try:
+        import time
+
+        with open(os.path.join(run_dir, "players", player, "commands.jsonl"), "a") as f:
+            f.write(json.dumps({"seq": None, "ts": time.time(), "argv": argv, "ok": False, "crash": True, "out": text}) + "\n")
+    except Exception:
+        pass
+
+
+def explain_no_connection(run_dir, player, sock_path, err, game="current"):
+    name = os.path.basename(run_dir)
+    lines = ["ERROR: cannot reach the game bridge for player %s in game %s (%s)." % (player, name, err)]
+    if not os.path.isdir(run_dir):
+        lines.append("There is no game directory %s. Start a game with `fo-game new`, list games with `fo-game list`." % run_dir)
+        return "\n".join(lines)
+    st = {}
+    try:
+        with open(os.path.join(run_dir, "players", player, "status.json")) as f:
+            st = json.load(f)
+    except Exception:
+        pass
+    server_up = False
+    try:
+        with open(os.path.join(run_dir, "server.pid")) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        server_up = True
+    except Exception:
+        pass
+    client_up = False
+    try:
+        if st.get("pid"):
+            os.kill(int(st["pid"]), 0)
+            client_up = True
+    except Exception:
+        pass
+    if not st:
+        if server_up:
+            lines.append("The game is still starting (the bridge has not reported yet). Wait a few seconds and retry.")
+        else:
+            lines.append("The game server is not running. Use `fo-game resume %s` or `fo-game new`." % name)
+    elif server_up and client_up:
+        lines.append("The game processes are running (turn %s); the bridge may be busy starting up. Wait a few seconds and retry." % st.get("turn"))
+    elif server_up:
+        lines.append("The AI client process of this player has DIED (last known turn %s) although the server still runs." % st.get("turn"))
+        lines.append("Recover with `fo-game resume %s`: it restarts the game from the latest autosave (orders of the unfinished turn are lost)." % name)
+    else:
+        lines.append("The game is stopped (last known turn %s). Continue it with `fo-game resume %s`." % (st.get("turn"), name))
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

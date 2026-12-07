@@ -1,0 +1,984 @@
+#!/usr/bin/python3.12
+"""fo-replay: turn a recorded FOAI game into something reviewable.
+
+  fo-replay html    [--game NAME] [--out FILE]      self-contained HTML viewer (map + slider + charts + logs)
+  fo-replay summary [--game NAME] [--from T] [--to T] [--every N] [--all]
+                                                    text timeline: per-turn empire table + what happened
+                                                    (--all: also minor events and, as typed and in order, every agent
+                                                    order / note / error, automatic actions, answers of other empires)
+  fo-replay turn N  [--game NAME]                   text dump of the true (no fog of war) state at turn N
+                                                    (empires, planets, fleets, fields, what the agent did)
+  fo-replay bundle  [--game NAME] [--out FILE]      the merged replay as one JSON file (for other tools)
+
+Data sources (all inside games/<name>/):
+  replay/static.json, replay/turn_NNNN.json    omniscient snapshots written by the server each turn
+  players/<player>/orders.jsonl                what the agent ordered each turn
+  players/<player>/commands.jsonl              every command the agent ran (trace, notes, errors)
+  players/<player>/turns/turn_NNNN.json        what the agent could see (events, combats)
+  players/<player>/messages.jsonl              chat / diplomacy received and sent (answers of other empires)
+See docs/REPLAY.md for the format.
+"""
+import argparse
+import base64
+import glob
+import gzip
+import json
+import math
+import os
+import re
+import shlex
+import sys
+
+HOME = os.environ.get("FOAI_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# categorical slots (dark surface), fixed order: empires get them in order of empire id
+SERIES = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
+
+
+def game_dir(name):
+    base = os.path.join(HOME, "games")
+    if not name:
+        name = os.environ.get("FOAI_GAME") or "current"
+    path = os.path.join(base, name)
+    if not os.path.isdir(path):
+        sys.exit("fo-replay: no such game: %s (see `fo-game list`)" % name)
+    return os.path.realpath(path)
+
+
+def load_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def load_jsonl(path):
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except Exception:
+                        pass
+    except FileNotFoundError:
+        pass
+    return out
+
+
+# ------------------------------------------------------------------ bundle
+def clip(text, n):
+    """Shortens text to about n characters at a word boundary (never mid-word) and marks the cut."""
+    text = str(text)
+    if len(text) <= n:
+        return text
+    cut = text[:n].rsplit(" ", 1)[0]
+    return cut + " ...[cut, full text in commands.jsonl]"
+
+
+def shjoin(argv):
+    """argv as the shell line the agent typed (arguments with spaces quoted)."""
+    return " ".join(shlex.quote(str(a)) if (str(a) == "" or any(ch in str(a) for ch in " \t\n'\"$&|;<>()*?")) else str(a) for a in argv)
+
+
+NOTE_COMMANDS = ("notes", "note", "hold", "mute", "explore", "chat")
+# options that make a note command change something even without a positional argument (`fo mute --clear`)
+NOTE_OPTIONS = ("--clear", "--off")
+# commands that try to change something in the game (orders, queue edits, diplomacy, designs)
+ORDER_COMMANDS = ("adopt", "annex", "build", "build-ship", "colonize", "de-adopt", "design-create", "design-delete", "diplomacy", "focus", "invade",
+                  "merge", "move", "production", "rename", "research", "scrap", "split", "stance", "undo")
+class _AutoArgv(object):
+    """Matches the argv of entries the bridge wrote for orders nobody typed: ["explore", "(auto)"] (auto-explore),
+    ["move", "(route)"] (next leg of a multi-leg route), ["colonize", "(auto)"] (settle on arrival)."""
+
+    def __eq__(self, other):
+        return isinstance(other, (list, tuple)) and len(other) == 2 and other[1] in ("(auto)", "(route)")
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+
+AUTO_ARGV = _AutoArgv()
+RESTART_TEXT = "game process restarted (resumed from autosave)"
+_NOCHANGE = re.compile(r"nothing changed|^No change\b", re.I)
+_CHANGED = re.compile(r"^(OK\b|NOT QUEUED)")
+
+
+def first_line(rec):
+    return str(rec.get("out", "")).strip().split("\n")[0]
+
+
+def read_command_log(path):
+    """commands.jsonl -> (commands, restarts).
+
+    commands: the records of real `fo` calls, in order (marker lines without "argv" are left out).
+    restarts: [{"turn", "ts", "index"}] - the game process was started again; index = number of commands before it.
+    A restart is known from a marker line {"event": "bridge_start", "turn", "ts"} (the first marker of a game is the
+    initial start, not a restart) or, in logs written before the markers existed, from `seq` starting again at 1.
+    """
+    cmds, restarts = [], []
+    markers = 0
+    marker_since_cmd = False
+    prev_seq = None
+    for rec in load_jsonl(path):
+        if not isinstance(rec, dict):
+            continue
+        if "argv" not in rec:
+            if rec.get("event") == "bridge_start":
+                markers += 1
+                marker_since_cmd = True
+                prev_seq = None
+                if markers > 1 or cmds:
+                    restarts.append({"turn": rec.get("turn"), "ts": rec.get("ts"), "index": len(cmds)})
+            continue
+        seq = rec.get("seq")
+        if isinstance(seq, int):
+            if prev_seq is not None and seq <= prev_seq and not marker_since_cmd:
+                restarts.append({"turn": rec.get("turn"), "ts": rec.get("ts"), "index": len(cmds)})
+            prev_seq = seq
+        marker_since_cmd = False
+        cmds.append(rec)
+    return cmds, restarts
+
+
+def message_text(m, ename):
+    """One line for a record of messages.jsonl."""
+    kind = m.get("kind")
+    who = lambda eid: "?" if eid is None else ename(eid)  # noqa: E731
+    if kind == "chat":
+        return "chat from %s (%s): \"%s\"" % (m.get("from_name") or "?", who(m.get("from_empire")), m.get("text", ""))
+    if kind == "chat_sent":
+        return "agent wrote to %s: \"%s\"" % (m.get("to") or "?", m.get("text", ""))
+    if kind == "diplomatic_message":
+        return "diplomatic message %s -> %s: %s" % (who(m.get("from_empire")), who(m.get("to_empire")), m.get("type"))
+    if kind == "diplomatic_message_sent":
+        return "agent sent %s to %s" % (m.get("type"), who(m.get("to_empire")))
+    if kind == "diplomatic_status":
+        return "diplomatic status between %s and %s is now %s" % (who(m.get("empire1")), who(m.get("empire2")), str(m.get("status")).split(".")[-1].upper())
+    return json.dumps(m)
+
+
+def field_reach(f):
+    return f.get("effect_radius") or 0.9 * (f.get("radius") or 0.0)
+
+
+def in_field(f, x, y):
+    return math.hypot(x - f["x"], y - f["y"]) <= field_reach(f)
+
+
+def build_bundle(gdir):
+    rdir = os.path.join(gdir, "replay")
+    static = load_json(os.path.join(rdir, "static.json"))
+    files = sorted(glob.glob(os.path.join(rdir, "turn_*.json")))
+    if not static or not files:
+        sys.exit("fo-replay: no replay snapshots in %s (the server writes one per turn)" % rdir)
+    raw = [t for t in (load_json(f) for f in files) if t]
+    sysname = {s["id"]: s["name"] for s in static["systems"]}
+
+    def sname(sid):
+        return "%s [%s]" % (sysname.get(sid) or "deep space", sid) if sid is not None and sid >= 0 else "deep space"
+
+    empires = {}  # id -> static info
+    planets_static = {}
+    field_types = {}  # type -> {"name", "effect"}
+    sys_xy = [(s["id"], s["x"], s["y"]) for s in static["systems"]]
+
+    def near(x, y):
+        """Where a point of the map is, in words."""
+        if not sys_xy:
+            return "(%.0f, %.0f)" % (x, y)
+        sid, sx, sy = min(sys_xy, key=lambda t: math.hypot(t[1] - x, t[2] - y))
+        d = math.hypot(sx - x, sy - y)
+        return "at %s" % sname(sid) if d < 1 else "(%.0f, %.0f), %.0f uu from %s" % (x, y, d, sname(sid))
+    turns = []
+    prev = None
+    for snap in raw:
+        turn = snap["turn"]
+        for e in snap["empires"]:
+            info = empires.setdefault(e["id"], {"id": e["id"], "name": e["name"], "player": e.get("player", ""), "game_colour": e.get("colour")})
+            info["name"] = e["name"]
+        for p in snap["planets"]:
+            planets_static.setdefault(p["id"], {"id": p["id"], "name": p["name"], "system": p["system"], "type": p["type"], "size": p["size"], "specials": []})
+            planets_static[p["id"]]["name"] = p["name"]
+            if p.get("specials"):
+                planets_static[p["id"]]["specials"] = p["specials"]
+        ename = lambda eid: empires[eid]["name"] if eid in empires else ("monsters" if eid == -1 else "empire %s" % eid)  # noqa: E731
+
+        owned = [p for p in snap["planets"] if p["owner"] >= 0 or p.get("species")]
+        dyn_planets = [{k: v for k, v in p.items() if k not in ("name", "system", "type", "size")} for p in owned]
+
+        # ---- per-empire derived numbers
+        agg = {eid: {"planets": 0, "pop": 0.0, "ships": 0, "armed": 0, "hp": 0.0, "attack": 0.0, "troops": 0.0} for eid in empires}
+        for p in owned:
+            a = agg.get(p["owner"])
+            if a:
+                a["planets"] += 1
+                a["pop"] += p.get("pop", 0.0)
+        for fl in snap["fleets"]:
+            a = agg.get(fl["owner"])
+            if not a:
+                continue
+            for s in fl["ships"]:
+                a["ships"] += 1
+                a["armed"] += 1 if s.get("armed") else 0
+                a["hp"] += s.get("hp", 0.0)
+                a["attack"] += s.get("attack", 0.0)
+                a["troops"] += s.get("troops", 0.0)
+        emp_rows = []
+        for e in snap["empires"]:
+            row = {k: e.get(k) for k in ("id", "capital", "eliminated", "won", "pp", "rp", "ip", "ip_stockpile", "policies", "techs", "research_queue", "production_queue", "supply", "diplomacy", "research_detail", "production_detail") if k in e or k not in ("diplomacy", "research_detail", "production_detail")}
+            a = agg[e["id"]]
+            row.update({k: (round(v, 1) if isinstance(v, float) else v) for k, v in a.items()})
+            emp_rows.append(row)
+
+        # ---- events derived by comparing with the previous snapshot
+        events = []
+        combats = load_json(os.path.join(rdir, "combats_%04d.json" % (turn - 1)), []) or []
+        killed_in = {}  # ship id -> system of the combat it died in
+        for c in combats:
+            for o in c.get("objects", []):
+                if o.get("destroyed") and o.get("kind") == "ship":
+                    killed_in[o["id"]] = c.get("system", -1)
+        if prev is not None:
+            pp_prev = {p["id"]: p for p in prev["planets"]}
+            newly_owned = {}  # system -> set(owner) for planets that got a new owner
+            for p in snap["planets"]:
+                q = pp_prev.get(p["id"])
+                if not q:
+                    continue
+                if p["owner"] != q["owner"]:
+                    st = planets_static[p["id"]]
+                    where = "%s [%s] in %s" % (st["name"], p["id"], sname(st["system"]))
+                    if q["owner"] < 0 <= p["owner"]:
+                        newly_owned.setdefault(st["system"], set()).add(p["owner"])
+                        if q.get("species"):
+                            kind, text = "planet_taken", "%s took the native planet %s (species %s)" % (ename(p["owner"]), where, q["species"])
+                        elif p.get("species"):
+                            kind, text = "colonised", "%s colonised %s (species %s)" % (ename(p["owner"]), where, p["species"])
+                        else:
+                            kind, text = "outpost", "%s established an outpost on %s" % (ename(p["owner"]), where)
+                    elif q["owner"] >= 0 > p["owner"]:
+                        kind, text = "planet_lost", "%s lost %s (now unowned)" % (ename(q["owner"]), where)
+                    else:
+                        newly_owned.setdefault(st["system"], set()).add(p["owner"])
+                        kind, text = "planet_captured", "%s captured %s from %s" % (ename(p["owner"]), where, ename(q["owner"]))
+                    events.append({"kind": kind, "empires": [x for x in (p["owner"], q["owner"]) if x >= 0], "system": st["system"], "text": text})
+                elif p["owner"] >= 0:
+                    if p.get("species") and not q.get("species"):
+                        st = planets_static[p["id"]]
+                        events.append({"kind": "colonised", "empires": [p["owner"]], "system": st["system"], "text": "%s: outpost %s [%s] in %s became a colony (species %s)" % (ename(p["owner"]), st["name"], p["id"], sname(st["system"]), p["species"])})
+                    if q.get("species") and not p.get("species"):
+                        st = planets_static[p["id"]]
+                        events.append({"kind": "depopulated", "empires": [p["owner"]], "system": st["system"], "text": "%s: planet %s [%s] was depopulated" % (ename(p["owner"]), st["name"], p["id"])})
+                    nb = sorted(set(p.get("buildings", [])) - set(q.get("buildings", [])))
+                    lb = sorted(b for b in set(q.get("buildings", [])) - set(p.get("buildings", [])) if not b.startswith("BLD_COL_"))
+                    st = planets_static[p["id"]]
+                    if nb:
+                        events.append({"kind": "building", "empires": [p["owner"]], "system": st["system"], "text": "%s: new building(s) on %s [%s]: %s" % (ename(p["owner"]), st["name"], p["id"], ", ".join(nb))})
+                    if lb:
+                        events.append({"kind": "building_lost", "empires": [p["owner"]], "system": st["system"], "text": "%s: building(s) gone from %s [%s]: %s" % (ename(p["owner"]), st["name"], p["id"], ", ".join(lb))})
+            # ships
+            def ship_index(s_):
+                idx = {}
+                for fl in s_["fleets"]:
+                    for sh in fl["ships"]:
+                        idx[sh["id"]] = (sh, fl)
+                return idx
+
+            before, after = ship_index(prev), ship_index(snap)
+            gone = {}
+            for shid, (sh, fl) in before.items():
+                if shid in after:
+                    continue
+                owners_here = newly_owned.get(fl["system"], set()) if fl["system"] >= 0 else set()
+                if sh.get("colony") and fl["owner"] in owners_here:
+                    continue  # consumed by colonisation
+                where_id = fl["system"]
+                if shid in killed_in:
+                    reason, where_id = "combat", killed_in[shid]
+                elif sh.get("troops", 0) > 0 and fl["owner"] in owners_here:
+                    reason = "invasion"
+                else:
+                    reason = "lost"
+                gone.setdefault((fl["owner"], where_id, reason, bool(fl.get("monster"))), []).append(sh)
+            for (owner, system, reason, monster), ships in sorted(gone.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+                who = ename(owner) if owner >= 0 else ("monsters" if monster else "unowned")
+                names = ", ".join("%s (%s)" % (s["name"], s["design"]) for s in ships[:6]) + (" ..." if len(ships) > 6 else "")
+                if reason == "invasion":
+                    text = "%s: %d troop ship(s) landed at %s: %s" % (who, len(ships), sname(system), names)
+                    kind = "invasion"
+                elif reason == "combat":
+                    text = "%s lost %d ship(s) in combat at %s: %s" % (who, len(ships), sname(system), names)
+                    kind = "ships_lost"
+                else:
+                    text = "%s: %d ship(s) removed at %s without a recorded combat (scrapped, merged into a planet/building, or lost to a special effect): %s" % (who, len(ships), sname(system), names)
+                    kind = "ships_removed"
+                events.append({"kind": kind, "empires": [owner] if owner >= 0 else [], "system": system, "text": text})
+            built = {}
+            for shid, (sh, fl) in after.items():
+                if shid not in before and fl["owner"] >= 0:
+                    built.setdefault(fl["owner"], {}).setdefault(sh["design"], 0)
+                    built[fl["owner"]][sh["design"]] += 1
+            for owner, designs in sorted(built.items()):
+                events.append({"kind": "ships_built", "empires": [owner], "system": -1, "text": "%s built %s" % (ename(owner), ", ".join("%d x %s" % (n, d) for d, n in sorted(designs.items())))})
+            # empires
+            ee_prev = {e["id"]: e for e in prev["empires"]}
+            for e in snap["empires"]:
+                q = ee_prev.get(e["id"])
+                if not q:
+                    continue
+                if e.get("eliminated") and not q.get("eliminated"):
+                    events.append({"kind": "eliminated", "empires": [e["id"]], "system": -1, "text": "%s was ELIMINATED" % e["name"]})
+                if e.get("won") and not q.get("won"):
+                    events.append({"kind": "won", "empires": [e["id"]], "system": -1, "text": "%s WON the game" % e["name"]})
+                if "tech_list" in e and "tech_list" in q:
+                    nt = sorted(set(e["tech_list"]) - set(q["tech_list"]))
+                    if nt:
+                        events.append({"kind": "tech", "empires": [e["id"]], "system": -1, "text": "%s researched %s" % (e["name"], ", ".join(nt))})
+                ap = sorted(set(e.get("policies") or []) - set(q.get("policies") or []))
+                dp = sorted(set(q.get("policies") or []) - set(e.get("policies") or []))
+                if ap:
+                    events.append({"kind": "policy", "empires": [e["id"]], "system": -1, "text": "%s adopted %s" % (e["name"], ", ".join(ap))})
+                if dp:
+                    events.append({"kind": "policy", "empires": [e["id"]], "system": -1, "text": "%s dropped %s" % (e["name"], ", ".join(dp))})
+                for other, st in sorted((e.get("diplomacy") or {}).items()):
+                    was = (q.get("diplomacy") or {}).get(other)
+                    if was and was != st and int(other) > e["id"]:
+                        events.append({"kind": "diplomacy", "empires": [e["id"], int(other)], "system": -1,
+                                       "text": "%s and %s: %s -> %s" % (e["name"], ename(int(other)), was.upper(), st.upper())})
+                if e.get("capital") != q.get("capital"):
+                    events.append({"kind": "capital", "empires": [e["id"]], "system": -1, "text": "%s: capital changed (planet %s -> %s)" % (e["name"], q.get("capital"), e.get("capital"))})
+
+        # ---- fields (Void Rift, Nebula, Ion Storm...): snapshots written before fields were recorded have no "fields" key
+        fields = []
+        for f in snap.get("fields") or []:
+            if "type" not in f:
+                continue
+            ft = field_types.setdefault(f["type"], {"name": f.get("name") or f["type"], "effect": ""})
+            if f.get("effect"):
+                ft["effect"] = f["effect"]
+            row = {k: f.get(k) for k in ("id", "type", "name", "x", "y", "radius", "effect_radius", "speed", "system", "age")}
+            row["effect_radius"] = round(field_reach(f), 1)
+            row["systems"] = sorted(sid for sid, sx, sy in sys_xy if in_field(f, sx, sy))
+            row["fleets"] = sorted(fl["id"] for fl in snap["fleets"] if in_field(f, fl["x"], fl["y"]))
+            fields.append(row)
+        if prev is not None and "fields" in prev and "fields" in snap:
+            before_f = {f["id"]: f for f in prev["fields"] if "type" in f}
+            now_f = {f["id"]: f for f in fields}
+            for fid, f in sorted(now_f.items()):
+                if fid not in before_f:
+                    events.append({"kind": "field", "empires": [], "system": f["system"] if f["system"] is not None else -1,
+                                   "text": "field %s [%s] appeared %s (radius %.0f)" % (f["name"], fid, near(f["x"], f["y"]), f["radius"])})
+            for fid, f in sorted(before_f.items()):
+                if fid not in now_f:
+                    events.append({"kind": "field", "empires": [], "system": f.get("system", -1),
+                                   "text": "field %s [%s] %s is gone" % (f.get("name") or f["type"], fid, near(f["x"], f["y"]))})
+
+        # ---- combats resolved while the previous turn was processed (recorded by the server)
+        for c in combats:
+            sides = {}
+            for o in c.get("objects", []):
+                sd = sides.setdefault(o["owner"], {"ships": 0, "ships_lost": 0, "planets": 0, "dealt": 0.0, "taken": 0.0})
+                if o["kind"] == "ship":
+                    sd["ships"] += 1
+                    sd["ships_lost"] += 1 if o.get("destroyed") else 0
+                else:
+                    sd["planets"] += 1
+                sd["dealt"] += o.get("damage_dealt", 0.0)
+                sd["taken"] += o.get("damage_taken", 0.0)
+            c["sides"] = {str(k): v for k, v in sides.items()}
+            parts = []
+            # every empire the engine put into the combat is named, also one without a recorded object (a combat
+            # without fire: its ships neither shot nor were shot, or left / were used up before the record was made)
+            for owner in sorted(set(sides) | set(c.get("empires") or [])):
+                who = ename(owner) if owner >= 0 else "monsters/natives"
+                sd = sides.get(owner)
+                if sd is None:
+                    there = [fl for fl in (prev["fleets"] if prev is not None else []) if fl["owner"] == owner and fl["system"] == c.get("system", -1)]
+                    n = sum(len(fl["ships"]) for fl in there)
+                    if n:
+                        parts.append("%s: %d ship(s) there at the start of the turn (%s), not in the combat record: no shot fired or taken" % (who, n, ", ".join("%s [%s]" % (fl["name"], fl["id"]) for fl in there[:3]) + (" ..." if len(there) > 3 else "")))
+                    else:
+                        parts.append("%s: took part, but has no object in the combat record (no shot fired or taken)" % who)
+                    continue
+                bits = []
+                if sd["ships"]:
+                    bits.append("%d ship(s), %d destroyed" % (sd["ships"], sd["ships_lost"]))
+                if sd["planets"]:
+                    bits.append("%d planet(s)" % sd["planets"])
+                bits.append("dealt %.0f / took %.0f damage" % (sd["dealt"], sd["taken"]))
+                parts.append("%s: %s" % (who, ", ".join(bits)))
+            bouts_txt = ("shots fired in %d of %d bouts" % (c["bouts_with_fire"], c.get("bouts", 0))) if c.get("bouts_with_fire") is not None else ("%d bouts" % c.get("bouts", 0))
+            c["text"] = "COMBAT at %s (%s) - %s" % (sname(c.get("system", -1)), bouts_txt, "; ".join(parts))
+            events.insert(0, {"kind": "combat", "empires": sorted(o for o in set(sides) | set(c.get("empires") or []) if o >= 0), "system": c.get("system", -1), "text": c["text"]})
+
+        fleets = []
+        for fl in snap["fleets"]:
+            fleets.append(
+                {
+                    "id": fl["id"],
+                    "name": fl["name"],
+                    "owner": fl["owner"],
+                    "x": fl["x"],
+                    "y": fl["y"],
+                    "system": fl["system"],
+                    "dest": fl["dest"],
+                    "monster": fl.get("monster", False),
+                    "next": fl.get("next", -1),
+                    "stance": fl.get("stance", ""),
+                    "speed": fl.get("speed"),
+                    "ships": [[s["id"], s["name"], s["design"], s["hp"], s["max_hp"], s["attack"], 1 if s.get("armed") else 0, s.get("troops", 0), 1 if s.get("colony") else 0, s.get("fuel"), s.get("fighter_attack", 0), s.get("shield", 0)] for s in fl["ships"]],
+                }
+            )
+        turns.append({"turn": turn, "empires": emp_rows, "planets": dyn_planets, "fleets": fleets, "fields": fields, "events": events, "combats": combats})
+        prev = snap
+
+    for n, eid in enumerate(sorted(empires)):
+        empires[eid]["colour"] = SERIES[n % len(SERIES)]
+
+    # ---- agent logs (per player that was driven through the bridge)
+    agents = {}
+    pbase = os.path.join(gdir, "players")
+    for player in sorted(os.listdir(pbase)) if os.path.isdir(pbase) else []:
+        pdir = os.path.join(pbase, player)
+        per_turn = {}
+        order_recs = {}  # turn -> the turn's line of orders.jsonl (the last one, if a turn was played again after a restart)
+        for rec in load_jsonl(os.path.join(pdir, "orders.jsonl")):
+            order_recs[str(rec.get("turn"))] = rec
+        empire_id = None
+        for f in sorted(glob.glob(os.path.join(pdir, "turns", "turn_*.json"))):
+            snap = load_json(f)
+            if not snap:
+                continue
+            empire_id = snap.get("empire_id", empire_id)
+            t = per_turn.setdefault(str(snap.get("turn")), {})
+            t["events"] = [ev.get("text", "") for ev in snap.get("events", []) if ev.get("template") != "RANDOM_BEGINNER_HINT"]
+            t["combats"] = snap.get("combats", [])
+        messages = {}  # turn -> [record]
+        for rec in load_jsonl(os.path.join(pdir, "messages.jsonl")):
+            messages.setdefault(str(rec.get("turn")), []).append(rec)
+
+        all_cmds, restarts = read_command_log(os.path.join(pdir, "commands.jsonl"))
+        typed = {}  # turn -> the commands the agent typed on that turn, in order
+        cmd_turn = []  # per record of all_cmds: (turn, is it part of the turn's trace)
+        last_turn = None
+        for rec in all_cmds:
+            if rec.get("turn") is not None:
+                last_turn = rec["turn"]
+            argv = rec.get("argv") or []
+            turn = rec.get("turn", last_turn)
+            # "->" = the answer of end-turn / wait (already counted when issued); AUTO_ARGV = issued by the bridge, not typed
+            is_typed = "->" not in argv and argv != AUTO_ARGV
+            cmd_turn.append((turn, is_typed))
+            if is_typed:
+                typed.setdefault(str(turn), []).append(rec)
+        restarts_at = {}  # turn -> [number of typed commands of that turn that came before the restart]
+        for r in restarts:
+            turn = r.get("turn")
+            if not isinstance(turn, int) or turn < 0:  # marker written before the turn number was known
+                turn = cmd_turn[r["index"]][0] if r["index"] < len(cmd_turn) else last_turn
+            if turn is None:
+                continue
+            after = sum(1 for tt, is_typed in cmd_turn[: r["index"]] if tt == turn and is_typed)
+            restarts_at.setdefault(str(turn), []).append({"after": after, "ts": r.get("ts")})
+
+        def ename_(eid):
+            return empires[eid]["name"] if eid in empires else "empire %s" % eid
+
+        for tkey in sorted(set(typed) | set(order_recs) | set(restarts_at) | set(messages) | set(per_turn), key=lambda k: (len(k), k)):
+            t = per_turn.setdefault(tkey, {})
+            recs = typed.get(tkey, [])
+            rst = sorted(restarts_at.get(tkey, []), key=lambda r: r["after"])
+            # orders issued before a restart never reached the server: the game continues from the autosave made at the
+            # start of the turn, and orders.jsonl holds only what was issued after the (last) restart
+            cut = rst[-1]["after"] if rst else 0
+            orec = order_recs.get(tkey)
+            pool, auto = {}, []
+            if orec is not None:
+                auto_ids = [o.get("id") for o in orec.get("final_orders", []) if o.get("command") == AUTO_ARGV]
+                ocmds = orec.get("commands", [])
+                for k, c in enumerate(ocmds):
+                    nxt = ocmds[k + 1] if k + 1 < len(ocmds) else {}
+                    plain = " ".join(str(a) for a in c.get("argv", []))
+                    if (nxt.get("argv") or [""])[0] == "undo" and nxt.get("ok", True) and ("counter-order `fo %s`" % plain) in str(nxt.get("desc", "")):
+                        continue  # not typed: the opposite order that `fo undo` issued; the undo entry that follows describes it
+                    if c.get("argv") == AUTO_ARGV:
+                        # the order it produced is the final order with the same description (if it was not replaced)
+                        oid = next((o.get("id") for o in orec.get("final_orders", []) if o.get("command") == AUTO_ARGV and o.get("desc") == c.get("desc")), None)
+                        a = {"text": c.get("desc", ""), "ok": c.get("ok", True)}
+                        if oid is not None and oid in auto_ids:
+                            a["order"] = oid
+                        if c.get("error"):
+                            a["error"] = clip(c["error"], 600)
+                        auto.append(a)
+                        continue
+                    cmd, ok = shjoin(c.get("argv", [])), c.get("ok", True)
+                    pool.setdefault(cmd, []).append({"cmd": cmd, "desc": c.get("desc", ""), "ok": ok, "error": clip(c["error"], 600) if c.get("error") else None, "pos": k})
+            todo = {}  # command line / (command line, ok) -> how often it is still typed (with an effect) after this point
+            for i, rec in enumerate(recs):
+                key = shjoin(rec.get("argv") or [])
+                if i >= cut and key in pool and not (rec.get("ok", True) and _NOCHANGE.search(first_line(rec))):
+                    for k in (key, (key, bool(rec.get("ok", True)))):
+                        todo[k] = todo.get(k, 0) + 1
+            commands, trace, remarks, failed = [], [], [], []
+            by_index = {}
+            for i, rec in enumerate(recs):
+                argv = rec.get("argv") or []
+                cmd = shjoin(argv)
+                ok = bool(rec.get("ok", True))
+                name = str(argv[0]) if argv else ""
+                line = first_line(rec)
+                # the complete ordered trace of what the agent asked and did this turn (outputs are in commands.jsonl)
+                trace.append([cmd, 0 if ok else (3 if rec.get("crash") else rec.get("exit", 1))])
+                if ok and name in NOTE_COMMANDS and (any(not str(x).startswith("--") for x in argv[1:]) or any(o in argv for o in NOTE_OPTIONS)):
+                    # the agent's own words / standing decisions: the closest thing to "why" that exists
+                    remarks.append({"cmd": cmd, "result": clip(line, 300), "i": i})
+                if rec.get("crash"):
+                    t["crash"] = cmd
+                    continue
+                item = None
+                if orec is not None and i >= cut:
+                    q = pool.get(cmd)
+                    nochange = bool(ok and _NOCHANGE.search(line))
+                    got = []
+                    if q and not nochange:
+                        # one typed command = one entry with the same outcome; the last time it is typed takes what is
+                        # left (one command can issue several orders, e.g. `fo explore 316,324`, or issue some and be
+                        # refused for the rest)
+                        todo[cmd] -= 1
+                        todo[(cmd, ok)] -= 1
+                        same = [e for e in q if e["ok"] == ok]
+                        got = list(q) if todo[cmd] <= 0 else (same if todo[(cmd, ok)] <= 0 else same[:1])
+                        for e in got:
+                            q.remove(e)
+                    if got:
+                        good, bad = [e for e in got if e["ok"]], [e for e in got if not e["ok"]]
+                        descs = []
+                        for e in good or got:
+                            if e["desc"] and e["desc"] not in descs:
+                                descs.append(e["desc"])
+                        item = {"cmd": cmd, "desc": "; ".join(descs), "ok": bool(ok) if good else False, "i": i}
+                        err = next((e["error"] for e in bad if e["error"]), None) or (clip(line[7:] if line.startswith("ERROR: ") else line, 600) if not ok else None)
+                        if err:
+                            item["error"] = err
+                        if good and (bad or not ok):
+                            item["partial"] = True  # some of its orders were issued, the rest was refused
+                    elif ok and name in ORDER_COMMANDS and (nochange or _CHANGED.search(line) or cmd in pool):
+                        # typed, accepted, but it issued no (new) order - e.g. "already ordered; nothing changed"
+                        item = {"cmd": cmd, "desc": clip(line, 300), "ok": True, "i": i}
+                        if nochange:
+                            item["noop"] = True
+                elif orec is not None and ok and name in ORDER_COMMANDS and _CHANGED.search(line) and not _NOCHANGE.search(line):
+                    item = {"cmd": cmd, "desc": clip(line, 300), "ok": True, "i": i, "lost": True}
+                if item is not None:
+                    commands.append(item)
+                    by_index[i] = item
+                elif not ok:
+                    err = clip(line, 600)
+                    if err.startswith("ERROR: "):
+                        err = err[7:]
+                    failed.append({"cmd": cmd, "error": err, "i": i})
+            # entries of orders.jsonl that no typed command took: nothing is dropped. They go to the command line they
+            # belong to if it was typed (a command answered "no change" although an order was logged), else to the end.
+            for e in sorted((e for q in pool.values() for e in q), key=lambda e: e["pos"]):
+                same = [c for c in commands if "i" in c and c["cmd"] == e["cmd"] and not c.get("lost")]
+                host = next((c for c in reversed(same) if not c.get("noop")), same[-1] if same else None)
+                if host is not None:
+                    if e["desc"] and e["desc"] not in host["desc"]:
+                        host["desc"] += (" (logged as: %s)" % e["desc"]) if host.get("noop") else ("; " + e["desc"])
+                    if e["error"] and "error" not in host:
+                        host["error"] = e["error"]
+                    continue
+                if commands and "i" not in commands[-1] and commands[-1]["cmd"] == e["cmd"] and commands[-1]["ok"] == e["ok"]:
+                    if e["desc"] and e["desc"] not in commands[-1]["desc"]:
+                        commands[-1]["desc"] += "; " + e["desc"]
+                    continue
+                item = {"cmd": e["cmd"], "desc": e["desc"], "ok": e["ok"]}
+                if e["error"]:
+                    item["error"] = e["error"]
+                commands.append(item)
+
+            # messages: `after` = how many of the turn's commands had been typed when it arrived; an answer of another
+            # empire is attached to the diplomacy / chat command it answers
+            msgs = []
+            for m in messages.get(tkey, []):
+                out = {k: v for k, v in m.items() if k != "ts"}
+                ts = m.get("ts")
+                after = sum(1 for rec in recs if rec.get("ts") is not None and ts is not None and rec["ts"] <= ts) if ts is not None else len(recs)
+                out["after"] = after
+                kind = m.get("kind")
+                other = None
+                if kind in ("chat", "diplomatic_message") and m.get("from_empire") not in (None, empire_id):
+                    other = m.get("from_empire")
+                elif kind == "diplomatic_status":
+                    other = next((x for x in (m.get("empire1"), m.get("empire2")) if x != empire_id), None)
+                    if empire_id not in (m.get("empire1"), m.get("empire2")):
+                        other = None
+                if other is not None:
+                    for i in range(after - 1, -1, -1):
+                        argv = [str(x) for x in (recs[i].get("argv") or [])]
+                        if i in by_index and argv[:1] == ["diplomacy"] and str(other) in argv[2:]:
+                            text = message_text(m, ename_)
+                            by_index[i].setdefault("replies", []).append(text)
+                            out["reply_to"] = i
+                            break
+                msgs.append(out)
+
+            t["n_commands"] = len(recs)
+            t["trace"] = trace
+            t["remarks"] = remarks
+            t["failed"] = failed
+            t["auto"] = auto
+            t["restarts"] = rst
+            t["messages"] = msgs
+            t.setdefault("events", [])
+            t.setdefault("combats", [])
+            if orec is not None:
+                t["commands"] = commands
+                orders = []
+                for o in orec.get("final_orders", []):
+                    item = {"id": o.get("id"), "text": o.get("desc", "")}
+                    for k in ("cancelled_by", "superseded_by"):
+                        if o.get(k) is not None:
+                            item[k] = o[k]
+                    if o.get("command") == AUTO_ARGV:
+                        item["auto"] = True
+                    if orders and orders[-1]["text"] == item["text"] and not any(k in item or k in orders[-1] for k in ("cancelled_by", "superseded_by")):
+                        orders[-1].setdefault("ids", [orders[-1]["id"]]).append(item["id"])  # one command, several identical engine orders
+                        continue
+                    orders.append(item)
+                t["orders"] = orders
+                t["seconds"] = orec.get("turn_seconds")
+        agents[player] = {"empire_id": empire_id, "turns": per_turn, "commands_total": len(all_cmds), "restarts": sum(len(v) for v in restarts_at.values())}
+
+    meta = load_json(os.path.join(gdir, "game.json"), {}) or {}
+    return {
+        "format": "foai-replay-1",
+        "game": os.path.basename(gdir),
+        "meta": meta,
+        "static": {"width": static.get("width"), "setup": static.get("setup"), "systems": static["systems"], "planets": sorted(planets_static.values(), key=lambda p: p["id"]),
+                   "field_types": field_types},
+        "empires": [empires[k] for k in sorted(empires)],
+        "turns": turns,
+        "agents": agents,
+    }
+
+
+# ------------------------------------------------------------------ text output
+def table(rows, header):
+    rows = [[str(c) for c in r] for r in rows]
+    rows = [list(header)] + rows
+    widths = [max(len(r[i]) for r in rows) for i in range(len(header))]
+    out = []
+    for n, r in enumerate(rows):
+        out.append("  ".join(c.ljust(widths[i]) for i, c in enumerate(r)).rstrip())
+        if n == 0:
+            out.append("  ".join("-" * w for w in widths))
+    return "\n".join(out)
+
+
+def f1(x):
+    return "-" if x is None else ("%.1f" % x)
+
+
+def empire_table(bundle, t):
+    names = {e["id"]: e for e in bundle["empires"]}
+    rows = []
+    for e in t["empires"]:
+        info = names[e["id"]]
+        flag = " (ELIMINATED)" if e.get("eliminated") else (" (WON)" if e.get("won") else "")
+        rows.append(
+            [
+                "%s [%s]%s" % (info["name"], e["id"], flag),
+                info.get("player", ""),
+                e["planets"],
+                f1(e["pop"]),
+                f1(e.get("pp")),
+                f1(e.get("rp")),
+                f1(e.get("ip")),
+                f1(e.get("ip_stockpile")),
+                e.get("techs"),
+                "%d (%d armed)" % (e["ships"], e["armed"]),
+                f1(e["attack"]),
+                f1(e["hp"]),
+                f1(e["troops"]),
+            ]
+        )
+    return table(rows, ["empire", "player", "planets", "pop", "PP", "RP", "IP/turn", "IP stock", "techs", "ships", "attack", "hull HP", "troops"])
+
+
+def out_path(path):
+    d = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError as e:
+        sys.exit("fo-replay: cannot create the output directory %s: %s" % (d, e))
+    return path
+
+
+def command_flags(c, n=200):
+    """The outcome of a command of the bundle's `commands` list, as a suffix for a text line."""
+    if c.get("partial"):
+        return "   [PARTLY REFUSED: %s | still issued: %s]" % (clip(" ".join(c.get("error", "").split()), n), clip(c.get("desc", ""), n))
+    if not c.get("ok", True):
+        return "   [REFUSED: %s]" % clip(" ".join(c.get("error", "").split()), n)
+    if c.get("lost"):
+        return "   [LOST: the game was restarted before the turn ended]"
+    if c.get("noop"):
+        return "   [nothing changed]"
+    return ""
+
+
+def auto_text(a):
+    return "%s%s%s" % (a.get("text", ""), "" if a.get("ok", True) else "   [REFUSED: %s]" % clip(" ".join(a.get("error", "").split()), 200),
+                       "   -> order [%s]" % a["order"] if a.get("order") is not None else "")
+
+
+def restart_text(r):
+    return RESTART_TEXT + (" - orders issued earlier on this turn, if any, were lost" if r.get("after") else "")
+
+
+def is_incoming(m, empire_id):
+    """A message of the bundle's `messages` list that came from somebody else (not the agent's own, not an echo of it)."""
+    kind = m.get("kind")
+    if kind in ("chat", "diplomatic_message"):
+        return m.get("from_empire") != empire_id
+    return kind == "diplomatic_status"
+
+
+def agent_lines(bundle, player, ag, at):
+    """Everything the agent did on one turn as text lines in the order it happened (for `summary --all`)."""
+    names = {e["id"]: e["name"] for e in bundle["empires"]}
+    ename = lambda eid: names.get(eid, "empire %s" % eid)  # noqa: E731
+    rows = []  # (position, sequence, text)
+    for a in at.get("auto", []):
+        rows.append((-1, "  ~ %s: (automatic, not typed) %s" % (player, auto_text(a))))
+    listed = set()
+    for c in at.get("commands", []):
+        pos = c["i"] if "i" in c else 1e9
+        listed.add(c.get("i"))
+        text = "  > %s: fo %s%s" % (player, c["cmd"], command_flags(c))
+        for r in c.get("replies", []):
+            text += "\n      < %s" % r
+        rows.append((pos, text))
+    for c in at.get("remarks", []):
+        if c.get("i") not in listed:
+            rows.append((c.get("i", 1e9), "  # %s: fo %s" % (player, c["cmd"])))
+    for c in at.get("failed", []):
+        rows.append((c.get("i", 1e9), "  ? %s: fo %s   [ERROR: %s]" % (player, c["cmd"], clip(" ".join(c.get("error", "").split()), 200))))
+    for r in at.get("restarts", []):
+        rows.append((r.get("after", 0) - 0.5, "  !! %s: %s" % (player, restart_text(r))))
+    for m in at.get("messages", []):
+        if "reply_to" not in m and is_incoming(m, ag.get("empire_id")):
+            rows.append((m.get("after", 1e9) - 0.25, "  < %s received: %s" % (player, message_text(m, ename))))
+    out = [text for _pos, _n, text in sorted((pos, n, text) for n, (pos, text) in enumerate(rows))]
+    if at.get("crash"):
+        out.append("  !! %s: THE GAME CLIENT CRASHED on `fo %s`; the turn's orders were lost" % (player, at["crash"]))
+    return out
+
+
+def cmd_summary(args):
+    bundle = build_bundle(game_dir(args.game))
+    turns = bundle["turns"]
+    first, last = turns[0]["turn"], turns[-1]["turn"]
+    lo = args.from_turn if args.from_turn is not None else first
+    hi = args.to_turn if args.to_turn is not None else last
+    if args.every < 1:
+        sys.exit("fo-replay: --every must be 1 or more")
+    have = "turns %d..%d are recorded" % (first, last)
+    if args.from_turn is not None and lo > last:
+        sys.exit("fo-replay: --from %d is after the last recorded turn (%s)" % (lo, have))
+    if args.to_turn is not None and hi < first:
+        sys.exit("fo-replay: --to %d is before the first recorded turn (%s)" % (hi, have))
+    if lo > hi:
+        sys.exit("fo-replay: --from %d is after --to %d (%s)" % (lo, hi, have))
+    out = ["Replay of game '%s': turns %d..%d recorded, setup %s" % (bundle["game"], turns[0]["turn"], turns[-1]["turn"], json.dumps(bundle["static"].get("setup")))]
+    out.append("Empires: " + "; ".join("%s [%s] played by %s%s" % (e["name"], e["id"], e.get("player") or "?", " (agent)" if e.get("player") in bundle["agents"] else "") for e in bundle["empires"]))
+    out.append("(true state without fog of war; 'attack' = damage per combat bout of all ship weapons with refinements, without fighters; 'hull HP' = sum of current structure)")
+    last_table = None
+    for t in turns:
+        n = t["turn"]
+        if n < lo or n > hi:
+            continue
+        show_table = (n - lo) % max(1, args.every) == 0 or n == hi
+        lines = []
+        for ev in t["events"]:
+            if ev["kind"] in ("ships_built", "tech", "policy", "building", "field") and not args.all:
+                continue
+            lines.append("  * " + ev["text"])
+        for player, ag in sorted(bundle["agents"].items()):
+            at = ag["turns"].get(str(n)) or {}
+            if args.all:
+                lines.extend(agent_lines(bundle, player, ag, at))
+            else:
+                lines.extend("  !! %s: %s" % (player, restart_text(r)) for r in at.get("restarts", []))
+        if show_table or lines:
+            out.append("")
+            out.append("--- turn %d ---" % n)
+        if show_table:
+            out.append(empire_table(bundle, t))
+            last_table = n
+        out.extend(lines)
+    if last_table != turns[-1]["turn"] and hi >= turns[-1]["turn"]:
+        out.append("")
+        out.append("--- final (turn %d) ---" % turns[-1]["turn"])
+        out.append(empire_table(bundle, turns[-1]))
+    print("\n".join(out))
+
+
+def cmd_turn(args):
+    bundle = build_bundle(game_dir(args.game))
+    t = next((x for x in bundle["turns"] if x["turn"] == args.n), None)
+    if not t:
+        sys.exit("fo-replay: turn %d not recorded (have %d..%d)" % (args.n, bundle["turns"][0]["turn"], bundle["turns"][-1]["turn"]))
+    names = {e["id"]: e["name"] for e in bundle["empires"]}
+    pst = {p["id"]: p for p in bundle["static"]["planets"]}
+    sysn = {s["id"]: s["name"] for s in bundle["static"]["systems"]}
+    own = lambda o: names.get(o, "-")  # noqa: E731
+    out = ["=== true state at the start of turn %d (game '%s') ===" % (args.n, bundle["game"]), "", empire_table(bundle, t), ""]
+    for e in t["empires"]:
+        out.append("%s: policies %s | researching %s | producing %s" % (names[e["id"]], ", ".join(e.get("policies") or []) or "-", ", ".join(e.get("research_queue") or []) or "-", ", ".join(e.get("production_queue") or []) or "-"))
+    out.append("")
+    out.append("Owned / populated planets:")
+    rows = []
+    for p in sorted(t["planets"], key=lambda p: (p["owner"] if p["owner"] >= 0 else 999, p["id"])):
+        st = pst[p["id"]]
+        rows.append(["%s [%s]" % (st["name"], p["id"]), "%s [%s]" % (sysn.get(st["system"], "?"), st["system"]), own(p["owner"]) if p["owner"] >= 0 else "(natives)", p.get("species") or "(outpost)", st["size"] + " " + st["type"], f1(p.get("pop")), f1(p.get("industry")), f1(p.get("research")), f1(p.get("influence")), f1(p.get("happiness")), f1(p.get("defense")), f1(p.get("shield")), f1(p.get("troops")), (p.get("focus") or "").replace("FOCUS_", "").lower(), ",".join(p.get("buildings") or [])])
+    out.append(table(rows, ["planet", "system", "owner", "species", "kind", "pop", "ind", "res", "inf", "stab", "def", "shield", "troops", "focus", "buildings"]))
+    out.append("")
+    out.append("Fleets:")
+    rows = []
+    for fl in sorted(t["fleets"], key=lambda f: (f["owner"] if f["owner"] >= 0 else 999, f["id"])):
+        ships = fl["ships"]
+        designs = {}
+        for s in ships:
+            designs[s[2]] = designs.get(s[2], 0) + 1
+        where = "%s [%s]" % (sysn.get(fl["system"], "?"), fl["system"]) if fl["system"] >= 0 else "in transit (%.0f, %.0f)" % (fl["x"], fl["y"])
+        dest = "%s [%s]" % (sysn.get(fl["dest"], "?"), fl["dest"]) if fl["dest"] >= 0 and fl["dest"] != fl["system"] else ""
+        rows.append(["%s [%s]" % (fl["name"], fl["id"]), own(fl["owner"]) if fl["owner"] >= 0 else ("(monster)" if fl["monster"] else "(unowned)"), where, dest, ", ".join("%dx %s" % (n, d) for d, n in sorted(designs.items())), f1(sum(s[5] for s in ships)), "%s/%s" % (f1(sum(s[3] for s in ships)), f1(sum(s[4] for s in ships))), f1(sum(s[7] for s in ships))])
+        inside = [f for f in t.get("fields", []) if fl["id"] in f.get("fleets", [])]
+        rows[-1] += [f1(fl.get("speed")), ", ".join("%s [%s]" % (f["name"], f["id"]) for f in inside)]
+    out.append(table(rows, ["fleet", "owner", "at", "heading to", "ships", "attack", "HP", "troops", "speed", "inside field"]))
+    out.append("")
+    if not t.get("fields"):
+        out.append("Fields: none on this turn (snapshots written before fields were recorded have none either)")
+    else:
+        out.append("Fields (drifting space phenomena; they act on everything within the effect radius of their centre):")
+        ftypes = bundle["static"].get("field_types") or {}
+        fleet_names = {fl["id"]: fl["name"] for fl in t["fleets"]}
+        rows = []
+        for f in sorted(t["fields"], key=lambda f: f["id"]):
+            rows.append(["%s [%s]" % (f["name"], f["id"]), f["type"], "(%.0f, %.0f)" % (f["x"], f["y"]), f1(f.get("radius")), f1(f.get("effect_radius")),
+                         ", ".join("%s [%s]" % (sysn.get(sid, "?"), sid) for sid in f.get("systems", [])) or "-",
+                         ", ".join("%s [%s]" % (fleet_names.get(fid, "?"), fid) for fid in f.get("fleets", [])) or "-"])
+        out.append(table(rows, ["field", "type", "centre", "radius", "effect radius", "systems inside", "fleets inside"]))
+        for ftype in sorted(set(f["type"] for f in t["fields"])):
+            info = ftypes.get(ftype) or {}
+            if info.get("effect"):
+                out.append("  %s: %s" % (info.get("name") or ftype, info["effect"]))
+    if t["events"]:
+        out.append("")
+        out.append("What changed since the previous turn:")
+        out.extend("  * " + ev["text"] for ev in t["events"])
+    ename = lambda eid: names.get(eid, "empire %s" % eid)  # noqa: E731
+    for player, ag in sorted(bundle["agents"].items()):
+        at = ag["turns"].get(str(args.n)) or {}
+        if at.get("restarts") or at.get("auto") or at.get("commands"):
+            out.append("")
+        for r in at.get("restarts", []):
+            when = "after %d of the %d commands listed in the trace below" % (r["after"], len(at.get("trace", []))) if r.get("after") else "before the agent's first command of this turn"
+            out.append("!! %s: %s (%s)" % (player, restart_text(r), when))
+        if at.get("auto"):
+            out.append("Automatic actions of %s's interface this turn (not typed by the agent):" % player)
+            out.extend("  ~ " + auto_text(a) for a in at["auto"])
+        if at.get("commands"):
+            out.append("Commands issued by %s this turn (as typed, in order):" % player)
+            for c in at["commands"]:
+                out.append("  > fo %s%s" % (c["cmd"], command_flags(c, 300)))
+                out.extend("      < %s" % r for r in c.get("replies", []))
+        incoming = [m for m in at.get("messages", []) if "reply_to" not in m and is_incoming(m, ag.get("empire_id"))]
+        if incoming:
+            out.append("Other messages %s received this turn:" % player)
+            out.extend("  < %s" % message_text(m, ename) for m in incoming)
+        if at.get("failed"):
+            out.append("Commands of %s that returned an error this turn (%d of %d commands):" % (player, len(at["failed"]), at.get("n_commands", 0)))
+            out.extend("  > fo %s\n      %s" % (c["cmd"], c["error"]) for c in at["failed"])
+        if at.get("crash"):
+            out.append("!! THE GAME CLIENT CRASHED on `fo %s`" % at["crash"])
+        if at.get("orders"):
+            out.append("Orders of %s sent to the server at the end of this turn:" % player)
+            for o in at["orders"]:
+                ids = ",".join(str(i) for i in o.get("ids", [o.get("id")]))
+                note = ""
+                if o.get("cancelled_by") is not None:
+                    note = "   [cancelled by order %s]" % o["cancelled_by"]
+                elif o.get("superseded_by") is not None:
+                    note = "   [replaced by order %s - only that one counts]" % o["superseded_by"]
+                out.append("  [%s] %s%s%s" % (ids, o["text"], "   (automatic)" if o.get("auto") and not o["text"].startswith("auto-") else "", note))
+        if at.get("remarks"):
+            out.append("Notes and standing decisions of %s this turn (its own words):" % player)
+            out.extend("  # fo %s" % c["cmd"] for c in at["remarks"])
+        if at.get("trace"):
+            out.append("Everything %s ran this turn, in order (%d commands; x = failed; outputs are in commands.jsonl):" % (player, len(at["trace"])))
+            out.append("  " + " | ".join(("x " if code else "") + cmd for cmd, code in at["trace"]))
+    print("\n".join(out))
+
+
+def cmd_bundle(args):
+    gdir = game_dir(args.game)
+    bundle = build_bundle(gdir)
+    out = out_path(args.out or os.path.join(gdir, "replay.json"))
+    with open(out, "w") as f:
+        json.dump(bundle, f)
+    print("wrote %s (%d turns, %.1f MB)" % (out, len(bundle["turns"]), os.path.getsize(out) / 1e6))
+
+
+def cmd_html(args):
+    gdir = game_dir(args.game)
+    bundle = build_bundle(gdir)
+    tpl_path = os.path.join(HOME, "bridge", "replay_viewer.html")
+    with open(tpl_path, encoding="utf-8") as f:
+        tpl = f.read()
+    payload = base64.b64encode(gzip.compress(json.dumps(bundle, ensure_ascii=False).encode("utf-8"), 9)).decode("ascii")
+    html = tpl.replace("__FOAI_TITLE__", "FreeOrion replay: %s" % bundle["game"]).replace("__FOAI_DATA__", payload)
+    out = out_path(args.out or os.path.join(gdir, "replay.html"))
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(html)
+    print("wrote %s (%d turns %d..%d, %.1f MB) - open it in any browser" % (out, len(bundle["turns"]), bundle["turns"][0]["turn"], bundle["turns"][-1]["turn"], os.path.getsize(out) / 1e6))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="fo-replay", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("html", help="build the HTML viewer")
+    p.add_argument("--game")
+    p.add_argument("--out")
+    p.set_defaults(fn=cmd_html)
+    p = sub.add_parser("summary", help="text timeline of the game")
+    p.add_argument("--game")
+    p.add_argument("--from", dest="from_turn", type=int)
+    p.add_argument("--to", dest="to_turn", type=int)
+    p.add_argument("--every", type=int, default=10, help="print the empire table every N turns counted from the first turn shown, and on the last turn (default 10)")
+    p.add_argument("--all", action="store_true", help="also list ships built, techs, policies, buildings, fields and, per agent in the order it happened: order commands as typed (>), answers of other empires (<), notes / standing decisions (#), other commands that failed (?), automatic actions of the interface (~), restarts of the game process (!!)")
+    p.set_defaults(fn=cmd_summary)
+    p = sub.add_parser("turn", help="true state at one turn")
+    p.add_argument("n", type=int)
+    p.add_argument("--game")
+    p.set_defaults(fn=cmd_turn)
+    p = sub.add_parser("bundle", help="write merged replay JSON")
+    p.add_argument("--game")
+    p.add_argument("--out")
+    p.set_defaults(fn=cmd_bundle)
+    args = ap.parse_args()
+    if not args.cmd:
+        ap.print_help()
+        return 1
+    args.fn(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

@@ -1,0 +1,2133 @@
+From aa0303948b2d0cda3ccf3e574eb2c57747ebd942 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:11:36 +0000
+Subject: [PATCH] FOAI: engine changes for an AI-agent text interface and
+ replays
+
+- AI client: manual turn end and idle() hook for the bridge; extra Python
+  API (orders list/rescind, annexation, combat logs incl. bout events,
+  sitreps, focus preview, design stats per species, tech/policy dump)
+- canAnnex no longer logs trial-order errors; each combat log is
+  requested at most twice
+- server: per-turn replay snapshots and combat records, ports for
+  parallel games, forced species / empire names per slot
+- stock AI moved to StockFreeOrionAI.py behind a bridge dispatcher
+- stringtable: fix "annexed by ERROR"
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01661Z8g8nXtRp26uaK32oEz
+---
+ client/AI/AIClientApp.cpp                 |  20 +-
+ client/AI/AIFramework.cpp                 |  20 +-
+ client/AI/AIFramework.h                   |   6 +
+ client/AI/AIWrapper.cpp                   | 474 +++++++++++++++++++++-
+ default/python/AI/FreeOrionAI.py          | 378 ++---------------
+ default/python/AI/StockFreeOrionAI.py     | 353 ++++++++++++++++
+ default/python/turn_events/foai_replay.py | 325 +++++++++++++++
+ default/python/turn_events/turn_events.py |  11 +-
+ default/stringtables/en.txt               |   2 +-
+ python/EmpireWrapper.cpp                  |   2 +
+ server/ServerApp.cpp                      | 162 ++++++++
+ server/ServerApp.h                        |   1 +
+ server/ServerFSM.cpp                      |  13 +
+ server/ServerFramework.cpp                |   9 +
+ server/ServerFramework.h                  |   1 +
+ server/ServerWrapper.cpp                  |  12 +
+ 16 files changed, 1436 insertions(+), 353 deletions(-)
+ create mode 100644 default/python/AI/StockFreeOrionAI.py
+ create mode 100644 default/python/turn_events/foai_replay.py
+
+diff --git a/client/AI/AIClientApp.cpp b/client/AI/AIClientApp.cpp
+index 6061692..cca4efa 100644
+--- a/client/AI/AIClientApp.cpp
++++ b/client/AI/AIClientApp.cpp
+@@ -21,6 +21,7 @@
+ #include "../../util/Order.h"
+ #include "../../Empire/Empire.h"
+ #include "../../Empire/Diplomacy.h"
++#include "../../combat/CombatLogManager.h"
+ 
+ #include "../../parse/PythonParser.h"
+ 
+@@ -151,8 +152,10 @@ void AIClientApp::Run() {
+                     break;
+                 if (const auto msg = Networking().GetMessage())
+                     HandleMessage(*msg);
+-                else
++                else {
++                    m_AI->Idle(); // FOAI: lets the AI script do work between messages
+                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
++                }
+ 
+             } catch (const boost::python::error_already_set&) {
+                 /* If the python interpreter is still running then keep
+@@ -342,6 +345,8 @@ void AIClientApp::HandleMessage(const Message& msg) {
+     case Message::MessageType::DIPLOMATIC_STATUS: {
+         DiplomaticStatusUpdateInfo diplo_update;
+         ExtractDiplomaticStatusMessageData(msg, diplo_update);
++        // FOAI: apply the new status at once (the stock AI client only learnt it with the next turn update)
++        Empires().SetDiplomaticStatus(diplo_update.empire1_id, diplo_update.empire2_id, diplo_update.diplo_status);
+         m_AI->HandleDiplomaticStatusUpdate(diplo_update);
+         break;
+     }
+@@ -365,6 +370,19 @@ void AIClientApp::HandleMessage(const Message& msg) {
+     case Message::MessageType::TURN_TIMEOUT:
+         break;
+ 
++    case Message::MessageType::DISPATCH_COMBAT_LOGS: { // FOAI: full combat logs
++        try {
++            std::vector<std::pair<int, CombatLog>> logs;
++            ExtractDispatchCombatLogsMessageData(msg, logs);
++            auto& clm{GetCombatLogManager()};
++            for (auto& [log_id, log] : logs)
++                clm.CompleteLog(log_id, std::move(log));
++        } catch (...) {
++            ErrorLogger() << "AIClientApp::HandleMessage : failed to extract combat logs";
++        }
++        break;
++    }
++
+     default: {
+         ErrorLogger() << "AIClientApp::HandleMessage : Received unknown Message type code " << msg.Type();
+         break;
+diff --git a/client/AI/AIFramework.cpp b/client/AI/AIFramework.cpp
+index 7c4393d..0e22ad5 100644
+--- a/client/AI/AIFramework.cpp
++++ b/client/AI/AIFramework.cpp
+@@ -140,7 +140,13 @@ void PythonAI::GenerateOrders()
+         //DebugLogger() << "PythonAI::GenerateOrders : getting generate orders object";
+         py::object generateOrdersPythonFunction = m_python_module_ai.attr("generateOrders");
+         //DebugLogger() << "PythonAI::GenerateOrders : generating orders";
+-        generateOrdersPythonFunction();
++        py::object generate_result = generateOrdersPythonFunction();
++        // FOAI: a generateOrders() that returns False defers the end of turn
++        // until the script calls doneTurn() (e.g. from its idle() hook).
++        if (generate_result.ptr() == Py_False) {
++            DebugLogger() << "PythonAI::GenerateOrders : end of turn deferred by AI script";
++            return;
++        }
+     } catch (const py::error_already_set&) {
+         HandleErrorAlreadySet();
+         if (!IsPythonRunning() || GetOptionsDB().Get<bool>("testing"))
+@@ -156,6 +162,18 @@ void PythonAI::GenerateOrders()
+     DebugLogger() << "PythonAI::GenerateOrders order generating time: " << order_timer.DurationString();
+ }
+ 
++void PythonAI::Idle()
++{
++    if (!m_idle_checked) {
++        m_idle_checked = true;
++        m_has_idle = PyObject_HasAttrString(m_python_module_ai.ptr(), "idle");
++    }
++    if (!m_has_idle)
++        return;
++    py::object idlePythonFunction = m_python_module_ai.attr("idle");
++    idlePythonFunction();
++}
++
+ void PythonAI::HandleChatMessage(int sender_id, const std::string& msg)
+ {
+     // call Python function that responds or ignores a chat message
+diff --git a/client/AI/AIFramework.h b/client/AI/AIFramework.h
+index b5c8d18..2e1ff3a 100644
+--- a/client/AI/AIFramework.h
++++ b/client/AI/AIFramework.h
+@@ -43,6 +43,10 @@ public:
+      */
+     void GenerateOrders();
+ 
++    /** Calls the optional idle() function of the AI script. Called by the AI
++      * client whenever there is no server message to process. (FOAI) */
++    void Idle();
++
+     /** @brief Called when another player sends a chat message to this AI.
+      *
+      * The AI subclass should respond or react to the message in a meaningful
+@@ -103,6 +107,8 @@ public:
+ private:
+     // reference to imported Python AI module
+     boost::python::object m_python_module_ai;
++    bool m_idle_checked = false;
++    bool m_has_idle = false;
+ };
+ 
+ 
+diff --git a/client/AI/AIWrapper.cpp b/client/AI/AIWrapper.cpp
+index 323ba92..acabec7 100644
+--- a/client/AI/AIWrapper.cpp
++++ b/client/AI/AIWrapper.cpp
+@@ -1,9 +1,12 @@
+ #include "AIWrapper.h"
+ 
+ #include "AIClientApp.h"
++#include "AIFramework.h"
+ #include "../ClientNetworking.h"
+ #include "../../universe/Fleet.h"
+ #include "../../universe/Planet.h"
++#include "../../universe/Ship.h"
++#include "../../universe/ShipPart.h"
+ #include "../../universe/ShipDesign.h"
+ #include "../../universe/Tech.h"
+ #include "../../universe/Universe.h"
+@@ -18,6 +21,12 @@
+ #include "../../Empire/EmpireManager.h"
+ #include "../../Empire/Diplomacy.h"
+ #include "../../Empire/Government.h"
++#include "../../combat/CombatLogManager.h"
++#include "../../combat/CombatEvents.h"
++#include "../../universe/Species.h"
++#include "../../universe/Conditions.h"
++#include "../../util/SitRepEntry.h"
++#include "../../network/Message.h"
+ #include "../../python/SetWrapper.h"
+ #include "../../python/CommonWrappers.h"
+ 
+@@ -251,6 +260,429 @@ namespace {
+         return 1;
+     }
+ 
++    // ------------------------------------------------------------------
++    // FOAI bridge extensions: extra accessors for agent-driven AI clients
++    // ------------------------------------------------------------------
++    auto FoaiSitReps() -> py::list
++    {
++        py::list retval;
++        ScriptingContext context;
++        auto empire = context.GetEmpire(AIClientApp::GetApp()->EmpireID());
++        if (!empire)
++            return retval;
++        for (const auto& sitrep : empire->SitReps()) {
++            py::dict d;
++            d["turn"] = sitrep.GetTurn();
++            d["template"] = sitrep.GetTemplateString();
++            d["label"] = sitrep.GetLabelString();
++            d["icon"] = sitrep.GetIcon();
++            std::string text;
++            try { text = sitrep.GetText(context); } catch (...) { text = sitrep.Dump(); }
++            d["text"] = text;
++            py::dict vars;
++            for (auto tag : sitrep.GetVariableTags()) {
++                std::string tag_str{tag};
++                vars[tag_str] = sitrep.GetDataString(tag_str);
++            }
++            d["vars"] = vars;
++            retval.append(d);
++        }
++        return retval;
++    }
++
++    void FoaiAppendCombatEvent(py::list& out, const CombatEvent& event, int viewer,
++                               const ScriptingContext& context, int depth)
++    {
++        py::dict d;
++        d["depth"] = depth;
++        if (auto* wf = dynamic_cast<const WeaponFireEvent*>(&event)) {
++            d["type"] = "attack";
++            d["bout"] = wf->bout;
++            d["round"] = wf->round;
++            d["attacker"] = wf->attacker_id;
++            d["target"] = wf->target_id;
++            d["weapon"] = wf->weapon_name;
++            d["power"] = wf->power;
++            d["shield"] = wf->shield;
++            d["damage"] = wf->damage;
++            d["attacker_owner"] = wf->attacker_owner_id;
++            d["target_owner"] = wf->target_owner_id;
++        } else if (auto* inc = dynamic_cast<const IncapacitationEvent*>(&event)) {
++            d["type"] = "incapacitated";
++            d["bout"] = inc->bout;
++            d["object"] = inc->object_id;
++            d["owner"] = inc->object_owner_id;
++        } else if (auto* bb = dynamic_cast<const BoutBeginEvent*>(&event)) {
++            d["type"] = "bout_begin";
++            d["bout"] = bb->bout;
++        } else if (auto* bt = dynamic_cast<const BoutEvent*>(&event)) {
++            d["type"] = "bout";   // one per combat bout that took place (also bouts without a shot)
++            (void)bt;             // its bout number is private; bouts come in order
++        } else if (auto* fl = dynamic_cast<const FighterLaunchEvent*>(&event)) {
++            d["type"] = "fighter_launch";
++            d["bout"] = fl->bout;
++            d["owner"] = fl->fighter_owner_empire_id;
++            d["launched_from"] = fl->launched_from_id;
++            d["number"] = fl->number_launched;
++        } else {
++            d["type"] = "other";
++        }
++        try { d["text"] = event.CombatLogDescription(viewer, context); } catch (...) { d["text"] = ""; }
++        try { d["debug"] = event.DebugString(context); } catch (...) { d["debug"] = ""; }
++        out.append(d);
++        try {
++            for (const auto& sub : event.SubEvents(viewer))
++                if (sub)
++                    FoaiAppendCombatEvent(out, *sub, viewer, context, depth + 1);
++        } catch (...) {}
++    }
++
++    /** returns combat logs known to this client for the given turn (or all
++      * turns if turn < 0) as a list of dicts. */
++    auto FoaiCombatLogs(int turn) -> py::list
++    {
++        py::list retval;
++        ScriptingContext context;
++        const int viewer = AIClientApp::GetApp()->EmpireID();
++        const auto& clm = GetCombatLogManager();
++        // log ids are sequential from 0; probe until several misses in a row
++        int misses = 0;
++        for (int id = 0; misses < 2000; ++id) {
++            auto log = clm.GetLog(id);
++            if (!log) { ++misses; continue; }
++            misses = 0;
++            if (turn >= 0 && log->turn != turn)
++                continue;
++            py::dict d;
++            d["id"] = id;
++            d["turn"] = log->turn;
++            d["system"] = log->system_id;
++            py::list empires, objects, damaged, destroyed;
++            for (int e : log->empire_ids) empires.append(e);
++            for (int o : log->object_ids) objects.append(o);
++            for (int o : log->damaged_object_ids) damaged.append(o);
++            for (int o : log->destroyed_object_ids) destroyed.append(o);
++            d["empires"] = empires;
++            d["objects"] = objects;
++            d["damaged"] = damaged;
++            d["destroyed"] = destroyed;
++            py::dict states;
++            for (const auto& [obj_id, state] : log->participant_states)
++                states[obj_id] = py::make_tuple(state.current_health, state.max_health);
++            d["participants"] = states;
++            py::list events;
++            for (const auto& event : log->combat_events)
++                if (event)
++                    FoaiAppendCombatEvent(events, *event, viewer, context, 0);
++            d["events"] = events;
++            retval.append(d);
++        }
++        return retval;
++    }
++
++    /** asks the server for full details of combat logs this client only has
++      * stubs for. Returns the number of logs requested. */
++    auto FoaiRequestCombatLogs() -> int
++    {
++        auto all_ids = GetCombatLogManager().IncompleteLogIDs();
++        // The server never delivers some logs (combats of other empires, logs from before a
++        // reload) and writes an error for every such request: ask for each id at most twice.
++        static std::map<int, int> tries;
++        std::vector<int> ids;
++        for (int id : all_ids)
++            if (tries[id]++ < 2)
++                ids.push_back(id);
++        if (ids.empty())
++            return 0;
++        static constexpr std::size_t batch = 50;
++        for (std::size_t i = 0; i < ids.size(); i += batch) {
++            std::vector<int> few(ids.begin() + i, ids.begin() + std::min(ids.size(), i + batch));
++            AIClientApp::GetApp()->Networking().SendMessage(RequestCombatLogsMessage(few));
++        }
++        return static_cast<int>(ids.size());
++    }
++
++    auto FoaiIssuedOrders() -> py::list
++    {
++        py::list retval;
++        for (const auto& [order_id, order] : AIClientApp::GetApp()->Orders())
++            if (order)
++                retval.append(py::make_tuple(order_id, order->Dump()));
++        return retval;
++    }
++
++    auto FoaiRescindOrder(int order_id) -> bool
++    {
++        ScriptingContext context;
++        return AIClientApp::GetApp()->Orders().RescindOrder(order_id, context);
++    }
++
++    auto FoaiAnnexationCost(int planet_id) -> double
++    {
++        ScriptingContext context;
++        auto* planet = context.ContextObjects().getRaw<Planet>(planet_id);
++        if (!planet)
++            return -1.0;
++        return planet->AnnexationCost(AIClientApp::GetApp()->EmpireID(), context);
++    }
++
++    // annexation conditions are evaluated with one of the empire's own objects as "source"
++    auto FoaiEmpireSource() -> std::shared_ptr<const UniverseObject>
++    {
++        ScriptingContext context;
++        return context.Empires().GetSource(AIClientApp::GetApp()->EmpireID(), context.ContextObjects());
++    }
++
++    auto FoaiCanAnnex(int planet_id) -> bool
++    {
++        const auto source = FoaiEmpireSource();
++        if (!source)
++            return false;
++        ScriptingContext context{source.get()};
++        // a mere question must not write "AnnexOrder given planet that does not meet ..." errors
++        // into the log: test the species' condition here before asking the order itself
++        const auto* planet = context.ContextObjects().getRaw<Planet>(planet_id);
++        if (!planet)
++            return false;
++        const auto* species = context.species.GetSpecies(planet->SpeciesName());
++        if (!species || !species->AnnexationCondition() ||
++            !species->AnnexationCondition()->EvalOne(context, planet))
++        { return false; }
++        return AnnexOrder::Check(AIClientApp::GetApp()->EmpireID(), planet_id, context);
++    }
++
++    // FOAI: evaluates every top-level part of the annexation condition of the species on the planet separately,
++    // so that the interface can tell the player WHICH requirement is not met.
++    auto FoaiAnnexDiagnosis(int planet_id) -> py::list
++    {
++        py::list retval;
++        const auto source = FoaiEmpireSource();
++        if (!source)
++            return retval;
++        ScriptingContext context{source.get()};
++        const auto* planet = context.ContextObjects().getRaw<Planet>(planet_id);
++        if (!planet)
++            return retval;
++        const auto* species = context.species.GetSpecies(planet->SpeciesName());
++        if (!species || !species->AnnexationCondition()) {
++            retval.append(py::make_tuple(std::string{"NoObject"}, false));
++            return retval;
++        }
++        const Condition::Condition* cond = species->AnnexationCondition();
++        if (const auto* and_cond = dynamic_cast<const Condition::And*>(cond)) {
++            for (const auto* op : and_cond->OperandsRaw())
++                if (op)
++                    retval.append(py::make_tuple(op->Dump(), op->EvalOne(context, planet)));
++        } else {
++            retval.append(py::make_tuple(cond->Dump(), cond->EvalOne(context, planet)));
++        }
++        return retval;
++    }
++
++    // FOAI: policy prerequisites / exclusions, tech researchability, per-item production ETAs, design removal
++    auto FoaiPolicyPrerequisites(const std::string& name) -> py::list
++    {
++        py::list retval;
++        if (const auto* policy = GetPolicy(name))
++            for (const auto& p : policy->Prerequisites())
++                retval.append(std::string{p});
++        return retval;
++    }
++
++    auto FoaiPolicyExclusions(const std::string& name) -> py::list
++    {
++        py::list retval;
++        if (const auto* policy = GetPolicy(name))
++            for (const auto& p : policy->Exclusions())
++                retval.append(std::string{p});
++        return retval;
++    }
++
++    auto FoaiTechResearchable(const std::string& name) -> bool
++    {
++        const auto* tech = GetTech(name);
++        return tech && tech->Researchable();
++    }
++
++    auto FoaiProductionNextItemTurns() -> py::list
++    {
++        py::list retval;
++        ScriptingContext context;
++        const auto empire = context.GetEmpire(AIClientApp::GetApp()->EmpireID());
++        if (!empire)
++            return retval;
++        for (const auto& elem : empire->GetProductionQueue())
++            retval.append(elem.turns_left_to_next_item);
++        return retval;
++    }
++
++    auto FoaiIssueDeleteShipDesignOrder(int design_id) -> int
++    {
++        auto* app = AIClientApp::GetApp();
++        ScriptingContext context;
++        const auto empire = context.GetEmpire(app->EmpireID());
++        if (!empire || !ShipDesignOrder::CheckErase(app->EmpireID(), design_id, true, context))
++            return 0;
++        app->Orders().IssueOrder(std::make_shared<ShipDesignOrder>(app->EmpireID(), design_id, true, context), context);
++        return 1;
++    }
++
++    auto FoaiIssueAnnexOrder(int planet_id) -> int
++    {
++        const auto source = FoaiEmpireSource();
++        if (!source)
++            return 0;
++        auto app = ClientApp::GetApp();
++        ScriptingContext context{source.get()};
++        if (!AnnexOrder::Check(app->EmpireID(), planet_id, context))
++            return 0;
++        app->Orders().IssueOrder(std::make_shared<AnnexOrder>(app->EmpireID(), planet_id, context), context);
++        return 1;
++    }
++
++    // FOAI: what-if for a planet focus. Temporarily sets the focus (no order is issued), re-estimates meters,
++    // returns the planet's projected meters plus the empire-wide sums of the target output meters, then restores.
++    auto FoaiFocusPreview(int planet_id, const std::string& focus) -> py::dict
++    {
++        py::dict retval;
++        const int empire_id = AIClientApp::GetApp()->EmpireID();
++        ScriptingContext context;
++        auto* planet = context.ContextObjects().getRaw<Planet>(planet_id);
++        if (!planet || !planet->OwnedBy(empire_id))
++            return retval;
++        const std::string old_focus = planet->Focus();
++        if (focus != old_focus && !planet->FocusAvailable(focus, context))
++            return retval;
++        Universe& universe = context.ContextUniverse();
++        if (focus != old_focus) {
++            planet->SetFocus(focus, context);
++            universe.UpdateMeterEstimates(context);
++        }
++        static constexpr std::array<std::pair<MeterType, const char*>, 9> METERS{{
++            {MeterType::METER_TARGET_INDUSTRY, "target_industry"}, {MeterType::METER_TARGET_RESEARCH, "target_research"},
++            {MeterType::METER_TARGET_INFLUENCE, "target_influence"}, {MeterType::METER_TARGET_HAPPINESS, "target_happiness"},
++            {MeterType::METER_TARGET_POPULATION, "target_population"}, {MeterType::METER_MAX_TROOPS, "max_troops"},
++            {MeterType::METER_MAX_DEFENSE, "max_defense"}, {MeterType::METER_MAX_SHIELD, "max_shield"},
++            {MeterType::METER_MAX_SUPPLY, "max_supply"}}};
++        for (const auto& [type, name] : METERS)
++            if (const auto* meter = planet->GetMeter(type))
++                retval[name] = meter->Current();
++        // FOAI: the active meters after the estimate include the one-off focus change penalties, i.e. they are
++        // what the planet yields on the turn the order is given
++        static constexpr std::array<std::pair<MeterType, const char*>, 4> NOW_METERS{{
++            {MeterType::METER_INDUSTRY, "industry"}, {MeterType::METER_RESEARCH, "research"},
++            {MeterType::METER_INFLUENCE, "influence"}, {MeterType::METER_HAPPINESS, "happiness"}}};
++        for (const auto& [type, name] : NOW_METERS)
++            if (const auto* meter = planet->GetMeter(type))
++                retval[name] = meter->Current();
++        double industry_now = 0.0, research_now = 0.0, influence_now = 0.0;
++        for (const auto* p : context.ContextObjects().allRaw<Planet>()) {
++            if (!p || !p->OwnedBy(empire_id))
++                continue;
++            if (const auto* meter = p->GetMeter(MeterType::METER_INDUSTRY)) industry_now += meter->Current();
++            if (const auto* meter = p->GetMeter(MeterType::METER_RESEARCH)) research_now += meter->Current();
++            if (const auto* meter = p->GetMeter(MeterType::METER_INFLUENCE)) influence_now += meter->Current();
++        }
++        retval["empire_industry"] = industry_now;
++        retval["empire_research"] = research_now;
++        retval["empire_influence"] = influence_now;
++        double industry = 0.0, research = 0.0, influence = 0.0;
++        for (const auto* p : context.ContextObjects().allRaw<Planet>()) {
++            if (!p || !p->OwnedBy(empire_id))
++                continue;
++            if (const auto* meter = p->GetMeter(MeterType::METER_TARGET_INDUSTRY)) industry += meter->Current();
++            if (const auto* meter = p->GetMeter(MeterType::METER_TARGET_RESEARCH)) research += meter->Current();
++            if (const auto* meter = p->GetMeter(MeterType::METER_TARGET_INFLUENCE)) influence += meter->Current();
++        }
++        retval["empire_target_industry"] = industry;
++        retval["empire_target_research"] = research;
++        retval["empire_target_influence"] = influence;
++        if (focus != old_focus) {
++            planet->SetFocus(old_focus, context);
++            universe.UpdateMeterEstimates(context);
++        }
++        return retval;
++    }
++
++    /** FOAI: real statistics of a ship design for this empire, measured on a temporary ship (the way the
++      * graphical client's design screen does it): includes researched weapon / armour refinements and the
++      * crew species' skills. */
++    auto FoaiDesignStats(int design_id, const std::string& species_name) -> py::dict
++    {
++        py::dict retval;
++        const int empire_id = AIClientApp::GetApp()->EmpireID();
++        ScriptingContext context;
++        Universe& universe = context.ContextUniverse();
++        const ShipDesign* design = universe.GetShipDesign(design_id);
++        if (!design)
++            return retval;
++        universe.InhibitUniverseObjectSignals(true);
++        auto temp = universe.InsertTemp<Ship>(empire_id, design_id, species_name, universe,
++                                              context.species, empire_id, context.current_turn);
++        if (!temp) {
++            universe.InhibitUniverseObjectSignals(false);
++            return retval;
++        }
++        universe.UpdateMeterEstimates(temp->ID(), context);
++        temp->Resupply(context.current_turn);
++        // second pass: effects whose activation needs an armed ship (species pilot skills) only see
++        // non-zero weapon meters after the first resupply
++        universe.UpdateMeterEstimates(temp->ID(), context);
++        temp->Resupply(context.current_turn);
++        static constexpr std::array<std::pair<MeterType, const char*>, 8> METERS{{
++            {MeterType::METER_MAX_STRUCTURE, "structure"}, {MeterType::METER_MAX_SHIELD, "shield"},
++            {MeterType::METER_MAX_FUEL, "fuel"}, {MeterType::METER_SPEED, "speed"},
++            {MeterType::METER_STEALTH, "stealth"}, {MeterType::METER_DETECTION, "detection"},
++            {MeterType::METER_MAX_DEFENSE, "defense"}, {MeterType::METER_MAX_SUPPLY, "supply"}}};
++        for (const auto& [type, name] : METERS)
++            if (const auto* meter = temp->GetMeter(type))
++                retval[name] = meter->Current();
++        py::list parts;
++        for (const auto& part_name : design->Parts()) {
++            if (part_name.empty())
++                continue;
++            const ShipPart* part = GetShipPart(part_name);
++            if (!part)
++                continue;
++            const auto* cap = temp->GetPartMeter(MeterType::METER_MAX_CAPACITY, part_name);
++            const auto* sec = temp->GetPartMeter(MeterType::METER_MAX_SECONDARY_STAT, part_name);
++            if (!cap) cap = temp->GetPartMeter(MeterType::METER_CAPACITY, part_name);
++            if (!sec) sec = temp->GetPartMeter(MeterType::METER_SECONDARY_STAT, part_name);
++            parts.append(py::make_tuple(part_name, static_cast<int>(part->Class()),
++                                        cap ? cap->Current() : part->Capacity(),
++                                        sec ? sec->Current() : part->SecondaryStat()));
++        }
++        retval["parts"] = parts;
++        retval["troops"] = temp->TroopCapacity(universe);
++        retval["damage"] = temp->TotalWeaponsShipDamage(context, 0.0f, false);
++        retval["damage_with_fighters"] = temp->TotalWeaponsShipDamage(context, 0.0f, true);
++        universe.Delete(temp->ID());
++        universe.InhibitUniverseObjectSignals(false);
++        return retval;
++    }
++
++    auto FoaiSpeciesOpinionOfEmpire(const std::string& species_name, int empire_id) -> py::tuple
++    {
++        ScriptingContext context;
++        const auto& sm = context.species;
++        return py::make_tuple(sm.SpeciesEmpireOpinion(species_name, empire_id, false, true),
++                              sm.SpeciesEmpireOpinion(species_name, empire_id, true, true));
++    }
++
++    auto FoaiSpeciesOpinionOfSpecies(const std::string& species_name, const std::string& rated) -> py::tuple
++    {
++        ScriptingContext context;
++        const auto& sm = context.species;
++        return py::make_tuple(sm.SpeciesSpeciesOpinion(species_name, rated, false, true),
++                              sm.SpeciesSpeciesOpinion(species_name, rated, true, true));
++    }
++
++    void FoaiDoneTurn()
++    {
++        auto* app = AIClientApp::GetApp();
++        app->StartTurn(app->GetAI()->GetSaveStateString());
++    }
++
+     auto IssueNewFleetOrder(const std::string& fleet_name, int ship_id) -> int
+     {
+         std::vector<int> ship_ids{ship_id};
+@@ -586,7 +1018,9 @@ namespace {
+         if (queue_it != queue.end())
+             AIClientApp::GetApp()->Orders().IssueOrder(
+                 std::make_shared<ProductionQueueOrder>(
+-                    ProductionQueueOrder::ProdQueueOrderAction::PAUSE_PRODUCTION,
++                    // FOAI: upstream ignored the flag and always paused
++                    pause ? ProductionQueueOrder::ProdQueueOrderAction::PAUSE_PRODUCTION
++                          : ProductionQueueOrder::ProdQueueOrderAction::RESUME_PRODUCTION,
+                     empire_id, queue_it->uuid),
+                 context);
+ 
+@@ -877,6 +1311,44 @@ namespace FreeOrionPython {
+                 +[]() -> const GalaxySetupData& { return AIClientApp::GetApp()->GetGalaxySetupData(); },
+                 py::return_value_policy<py::copy_const_reference>());
+ 
++
++        // FOAI bridge extensions
++        py::def("doneTurn",                 FoaiDoneTurn, "Sends this turn's orders to the server and ends the turn. Only needed when generateOrders() returned False to defer the end of turn.");
++        py::def("issueAnnexOrder",
++                FoaiIssueAnnexOrder,
++                "Orders the planet with the indicated ID to be annexed. Returns 1 on success, 0 on failure.");
++        py::def("issueFleetAggressionOrder",
++                +[](int fleet_id, int level) -> int {
++                    FleetAggression aggr = FleetAggression::FLEET_PASSIVE;
++                    switch (level) {
++                    case 1: aggr = FleetAggression::FLEET_DEFENSIVE; break;
++                    case 2: aggr = FleetAggression::FLEET_OBSTRUCTIVE; break;
++                    case 3: aggr = FleetAggression::FLEET_AGGRESSIVE; break;
++                    default: break;
++                    }
++                    return Issue<AggressiveOrder>(fleet_id, aggr);
++                },
++                "Sets the stance of a fleet: 0 passive, 1 defensive, 2 obstructive, 3 aggressive.");
++        py::def("canAnnex",                 FoaiCanAnnex);
++        py::def("policyPrerequisites",      FoaiPolicyPrerequisites);
++        py::def("policyExclusions",         FoaiPolicyExclusions);
++        py::def("techResearchable",         FoaiTechResearchable);
++        py::def("productionNextItemTurns",  FoaiProductionNextItemTurns);
++        py::def("issueDeleteShipDesignOrder", FoaiIssueDeleteShipDesignOrder,
++                "FOAI: removes one of the empire's own (remembered) ship designs from its list of designs.");
++        py::def("annexDiagnosis",           FoaiAnnexDiagnosis,
++                "FOAI: list of (condition text, satisfied) for each top-level requirement of annexing the planet.");
++        py::def("focusPreview",             FoaiFocusPreview, "What-if: projected meters of a planet (and empire-wide target sums) if it had the given focus. No order is issued.");
++        py::def("designStats",              FoaiDesignStats, "Real statistics (meters with researched refinements and species skills) of a ship design built now with the given crew species.");
++        py::def("annexationCost",           FoaiAnnexationCost);
++        py::def("sitReps",                  FoaiSitReps, "Returns this empire's situation reports as a list of dicts.");
++        py::def("combatLogs",               FoaiCombatLogs, "Returns the combat logs of the given turn (all turns if negative) as a list of dicts.");
++        py::def("requestCombatLogs",        FoaiRequestCombatLogs, "Requests full details of incompletely known combat logs from the server.");
++        py::def("issuedOrders",             FoaiIssuedOrders, "Returns (order id, description) tuples for the orders issued this turn.");
++        py::def("rescindOrder",             FoaiRescindOrder, "Undoes the order with the given id. Returns True on success.");
++        py::def("speciesOpinionOfEmpire",   FoaiSpeciesOpinionOfEmpire, "Returns (current, target) opinion of the named species about the empire.");
++        py::def("speciesOpinionOfSpecies",  FoaiSpeciesOpinionOfSpecies, "Returns (current, target) opinion of the named species about another species.");
++
+         py::scope().attr("INVALID_GAME_TURN") = INVALID_GAME_TURN;
+     }
+ }
+diff --git a/default/python/AI/FreeOrionAI.py b/default/python/AI/FreeOrionAI.py
+index 522030f..2e38a2d 100644
+--- a/default/python/AI/FreeOrionAI.py
++++ b/default/python/AI/FreeOrionAI.py
+@@ -1,353 +1,35 @@
+-"""The FreeOrionAI module contains the methods which can be made by the C game client;
+-these methods in turn activate other portions of the python AI code."""
+-from functools import wraps
+-from logging import debug, error, fatal, info
++"""FOAI dispatcher.
+ 
+-from common.configure_logging import redirect_logging_to_freeorion_logger
+-
+-# Logging is redirected before other imports so that import errors appear in log files.
+-redirect_logging_to_freeorion_logger()
+-
+-import freeOrionAIInterface as fo
+-import random
++AI players named in the FOAI_AGENT_PLAYERS environment variable (comma
++separated player names such as "AI_1") are driven by an external agent through
++the FOAI bridge. All other AI players run the stock FreeOrion Python AI.
++"""
++import os
+ import sys
+ 
+-from common.option_tools import parse_config
+-
+-parse_config(fo.getOptionsDBOptionStr("ai-config"), fo.getUserConfigDir())
+-
+-from freeorion_tools.fo_chat_handler import configure_debug_chat, process_chat_message
+-from freeorion_tools.patch_interface import patch_interface
+-
+-patch_interface()
+-
+-import ColonisationAI
+-import DiplomaticCorp
+-import ExplorationAI
+-import FleetUtilsAI
+-import InvasionAI
+-import MilitaryAI
+-import PlanetUtilsAI
+-import PolicyAI
+-import PriorityAI
+-import ProductionAI
+-import ResearchAI
+-import ResourcesAI
+-import ShipDesignAI
+-import TechsListsAI
+-from AIDependencies import INVALID_ID
+-from aistate_interface import create_new_aistate, get_aistate, load_aistate
+-from character.character_module import Aggression
+-from character.character_strings_module import (
+-    get_trait_name_aggression,
+-    possible_capitals,
+-)
+-from common.handlers import init_handlers
+-from common.listeners import listener
+-from empire.survey_universe import survey_universe
+-from expansion_plans.expansion_plans_implementation import initialise_expansion_plans
+-from freeorion_tools import chat_human
+-from freeorion_tools.timers import AITimer
+-from generate_orders import (
+-    empire_is_ok,
+-    greet_on_first_turn,
+-    print_existing_rules,
+-    print_starting_intro,
+-    replay_turn_after_load,
+-    set_game_turn_seed,
+-    update_resource_pool,
+-)
+-
+-initialise_expansion_plans()
+-
+-turn_timer = AITimer("full turn")
+-
+-user_dir = fo.getUserDataDir()
+-debug("Path to folder for user specific data: %s" % user_dir)
+-debug("Python paths %s" % sys.path)
+-
+-
+-diplomatic_corp = None
+-
+-
+-def error_handler(func):
+-    """Decorator that logs any exception in decorated function, then re-raises"""
+-
+-    @wraps(func)
+-    def _error_handler(*args, **kwargs):
+-        try:
+-            res = func(*args, **kwargs)
+-            return res
+-        except Exception as e:
+-            error("Exception %s occurred during %s", e, func.__name__, exc_info=True)
+-            raise
+-
+-    return _error_handler
+-
+-
+-def _pre_game_start(empire_id):
+-    """
+-    Configuration that should be done before AI start operating.
+-    """
+-    aistate = get_aistate()
+-    aggression_trait = aistate.character.get_trait(Aggression)
+-    diplomatic_corp_configs = {
+-        fo.aggression.beginner: DiplomaticCorp.BeginnerDiplomaticCorp,
+-        fo.aggression.maniacal: DiplomaticCorp.ManiacalDiplomaticCorp,
+-    }
+-    global diplomatic_corp
+-    diplomatic_corp = diplomatic_corp_configs.get(aggression_trait.key, DiplomaticCorp.DiplomaticCorp)()
+-    TechsListsAI.test_tech_integrity()
+-    configure_debug_chat(empire_id)
+-
+-
+-def _choose_aggression():
+-    galaxy_setup_data = fo.getGalaxySetupData()
+-    aggression = int(galaxy_setup_data.maxAIAggression)
+-
+-    if aggression > 0:
+-        rng = random.Random()
+-        galaxy_seed = hash(galaxy_setup_data.seed)
+-        empire_seed = 3 * hash(fo.getEmpire().name)
+-        rng.seed(galaxy_seed * empire_seed)
+-
+-        random_number = rng.randint(0, 99)
+-        if random_number > 74:
+-            aggression -= 1
+-
+-    return fo.aggression(aggression)
+-
+-
+-@error_handler
+-def startNewGame():  # pylint: disable=invalid-name
+-    """Called by client when a new game is started (but not when a game is loaded).
+-    Should clear any pre-existing state and set up whatever is needed for AI to generate orders."""
+-    empire = fo.getEmpire()
+-    if empire is None:
+-        fatal("This client has no empire. Ignoring new game start message.")
+-        return
++import freeOrionAIInterface as fo
+ 
+-    if empire.eliminated:
+-        info("This empire has been eliminated. Ignoring new game start message.")
+-        return
+-    # initialize AIstate
+-    debug("Initializing AI state...")
+-    aistate = create_new_aistate(_choose_aggression())
+-    aggression_trait = aistate.character.get_trait(Aggression)
+-    debug(
+-        "New game started, AI Aggression level %d (%s)"
+-        % (aggression_trait.key, get_trait_name_aggression(aistate.character))
++_agent_players = [p for p in os.environ.get("FOAI_AGENT_PLAYERS", "").split(",") if p]
++
++if fo.playerName() in _agent_players:
++    sys.path.insert(0, os.environ["FOAI_BRIDGE_DIR"])
++    from foai_bridge.entry import (  # noqa: F401
++        generateOrders,
++        handleChatMessage,
++        handleDiplomaticMessage,
++        handleDiplomaticStatusUpdate,
++        idle,
++        prepareForSave,
++        resumeLoadedGame,
++        startNewGame,
++    )
++else:
++    from StockFreeOrionAI import (  # noqa: F401
++        generateOrders,
++        handleChatMessage,
++        handleDiplomaticMessage,
++        handleDiplomaticStatusUpdate,
++        prepareForSave,
++        resumeLoadedGame,
++        startNewGame,
+     )
+-    aistate.session_start_cleanup()
+-    debug("Initialization of AI state complete!")
+-    debug("Trying to rename our homeworld...")
+-    planet_id = PlanetUtilsAI.get_capital()
+-    universe = fo.getUniverse()
+-    if planet_id != INVALID_ID:
+-        planet = universe.getPlanet(planet_id)
+-        new_name = " ".join([random.choice(possible_capitals(aistate.character)).strip(), planet.name])
+-        debug("    Renaming to %s..." % new_name)
+-        res = fo.issueRenameOrder(planet_id, new_name)
+-        debug("    Result: %d; Planet is now named %s" % (res, planet.name))
+-    _pre_game_start(empire.empireID)
+-
+-
+-@error_handler
+-def resumeLoadedGame(saved_state_string):  # pylint: disable=invalid-name
+-    """Called by client to when resume a loaded game."""
+-    debug("Resuming loaded game")
+-
+-    if saved_state_string == "NO_STATE_YET" and fo.currentTurn() == 1:
+-        info("AI given uninitialized state-string to resume from on turn 1.")
+-        info(
+-            "Assuming post-universe-generation autosave before any orders were sent "
+-            "and behaving as if a new game was started."
+-        )
+-        return startNewGame()
+-
+-    if fo.getEmpire() is None:
+-        fatal("This client has no empire. Doing nothing to resume loaded game.")
+-        return
+-
+-    if fo.getEmpire().eliminated:
+-        info("This empire has been eliminated. Ignoring resume loaded game.")
+-        return
+-
+-    aistate = None
+-    if saved_state_string == "NOT_SET_BY_CLIENT_TYPE":
+-        info("AI assigned to empire previously run by human.")
+-        chat_human("We have been assigned an empire previously run by a human player. We can manage this.")
+-    elif saved_state_string == "":
+-        error(
+-            "AI given empty state-string to resume from. "
+-            "AI can continue but behaviour may be different from the previous session."
+-        )
+-    else:
+-        try:
+-            # loading saved state
+-            aistate = load_aistate(saved_state_string)
+-        except Exception as e:
+-            error(
+-                "Failed to load the AIstate from the savegame: %s"
+-                " AI can continue but behaviour may be different from the previous session.",
+-                e,
+-                exc_info=True,
+-            )
+-    if aistate is None:
+-        info("Creating new ai state due to failed load.")
+-        aistate = create_new_aistate(_choose_aggression())
+-    aistate.session_start_cleanup()
+-    _pre_game_start(fo.getEmpire().empireID)
+-
+-
+-@error_handler
+-def prepareForSave():  # pylint: disable=invalid-name
+-    """Called by client when the game is about to be saved, to let the Python AI know it should save any AI state
+-    information, such as plans or knowledge about the game from previous turns,
+-    in the state string so that they can be restored if the game is loaded."""
+-    empire = fo.getEmpire()
+-    if empire is None:
+-        fatal("This client has no empire. Doing nothing to prepare for save.")
+-        return
+-
+-    if empire.eliminated:
+-        info("This empire has been eliminated. Save info request")
+-        return
+-
+-    info("Preparing for game save by serializing state")
+-
+-    # serialize (convert to string) global state dictionary and send to AI client to be stored in save file
+-    import savegame_codec
+-
+-    try:
+-        dump_string = savegame_codec.build_savegame_string()
+-        fo.setSaveStateString(dump_string)
+-    except Exception as e:
+-        error(
+-            "Failed to encode the AIstate as save-state string. "
+-            "The resulting save file should be playable but the AI "
+-            "may have a different aggression. The error raised was: %s" % e,
+-            exc_info=True,
+-        )
+-
+-
+-@error_handler
+-def handleChatMessage(sender_id, message_text):  # pylint: disable=invalid-name
+-    """Called when this player receives a chat message. sender_id is the player who sent the message, and
+-    message_text is the text of the sent message."""
+-    empire = fo.getEmpire()
+-    if empire is None:
+-        fatal("This client has no empire. Doing nothing to handle chat message.")
+-        return
+-
+-    if empire.eliminated:
+-        debug("This empire has been eliminated. Ignoring chat message")
+-        return
+-    process_chat_message(sender_id, message_text, diplomatic_corp)
+-
+-
+-@error_handler
+-def handleDiplomaticMessage(message):  # pylint: disable=invalid-name
+-    """Called when this player receives a diplomatic message update from the server,
+-    such as if another player declares war, accepts peace, or cancels a proposed peace treaty."""
+-    empire = fo.getEmpire()
+-    if empire is None:
+-        fatal("This client has no empire. Doing nothing to handle diplomatic message.")
+-        return
+-
+-    if empire.eliminated:
+-        debug("This empire has been eliminated. Ignoring diplomatic message")
+-        return
+-
+-    diplomatic_corp.handle_diplomatic_message(message)
+-
+-
+-@error_handler
+-def handleDiplomaticStatusUpdate(status_update: fo.diplomaticStatusUpdate):  # pylint: disable=invalid-name
+-    """Called when this player receives an update about the diplomatic status between players, which may
+-    or may not include this player."""
+-    empire = fo.getEmpire()
+-    if empire is None:
+-        fatal("This client has no empire. Doing nothing to handle diplomatic status message.")
+-        return
+-
+-    if empire.eliminated:
+-        debug("This empire has been eliminated. Ignoring diplomatic status update")
+-        return
+-
+-    diplomatic_corp.handle_diplomatic_status_update(status_update)
+-
+-
+-generate_order_timer = AITimer("generate orders")
+-
+-
+-@error_handler
+-@listener
+-def generateOrders():  # pylint: disable=invalid-name
+-    """
+-    Called once per turn to tell the Python AI to generate
+-    and issue orders, i.e. to control its empire.
+-
+-    After leaving this function, the AI's turn will be finished
+-    and its orders will be sent to the server.
+-    """
+-    turn_timer.start("AI planning")
+-    print_existing_rules()
+-
+-    if not empire_is_ok():
+-        return
+-
+-    DiplomaticCorp.check_gang_up()
+-
+-    set_game_turn_seed()
+-
+-    generate_order_timer.start("Update states on server")
+-    # This code block is required for correct AI work.
+-    update_resource_pool()
+-
+-    generate_order_timer.start("Prepare each turn data")
+-    # results of this function are needed in many places...
+-
+-    greet_on_first_turn(diplomatic_corp)
+-
+-    if replay_turn_after_load():
+-        return
+-
+-    survey_universe()
+-
+-    print_starting_intro()
+-
+-    aistate = get_aistate()
+-    aistate.prepare_for_new_turn()
+-    debug("Calling AI Modules")
+-    # call AI modules
+-    action_list = [
+-        ShipDesignAI.Cache.update_for_new_turn,
+-        PriorityAI.calculate_priorities,
+-        ExplorationAI.assign_scouts_to_explore_systems,
+-        ColonisationAI.assign_colony_fleets_to_colonise,
+-        InvasionAI.assign_invasion_fleets_to_invade,
+-        MilitaryAI.assign_military_fleets_to_systems,
+-        FleetUtilsAI.generate_fleet_orders_for_fleet_missions,
+-        FleetUtilsAI.issue_fleet_orders_for_fleet_missions,
+-        ResearchAI.generate_research_orders,
+-        ProductionAI.generate_production_orders,
+-        ResourcesAI.generate_resources_orders,
+-        PolicyAI.generate_policy_orders,
+-    ]
+-
+-    for action in action_list:
+-        try:
+-            generate_order_timer.start(action.__name__)
+-            action()
+-            generate_order_timer.stop()
+-        except Exception as e:
+-            error(f"Exception {e} while trying to {action.__name__}", exc_info=True)
+-
+-    aistate.last_turn_played = fo.currentTurn()
+-    generate_order_timer.stop_print_and_clear()
+-    turn_timer.stop_print_and_clear()
+-    turn_timer.start("Time between AI turn")
+-
+-
+-init_handlers(fo.getOptionsDBOptionStr("ai-config"), fo.getAIDir())
+diff --git a/default/python/AI/StockFreeOrionAI.py b/default/python/AI/StockFreeOrionAI.py
+new file mode 100644
+index 0000000..522030f
+--- /dev/null
++++ b/default/python/AI/StockFreeOrionAI.py
+@@ -0,0 +1,353 @@
++"""The FreeOrionAI module contains the methods which can be made by the C game client;
++these methods in turn activate other portions of the python AI code."""
++from functools import wraps
++from logging import debug, error, fatal, info
++
++from common.configure_logging import redirect_logging_to_freeorion_logger
++
++# Logging is redirected before other imports so that import errors appear in log files.
++redirect_logging_to_freeorion_logger()
++
++import freeOrionAIInterface as fo
++import random
++import sys
++
++from common.option_tools import parse_config
++
++parse_config(fo.getOptionsDBOptionStr("ai-config"), fo.getUserConfigDir())
++
++from freeorion_tools.fo_chat_handler import configure_debug_chat, process_chat_message
++from freeorion_tools.patch_interface import patch_interface
++
++patch_interface()
++
++import ColonisationAI
++import DiplomaticCorp
++import ExplorationAI
++import FleetUtilsAI
++import InvasionAI
++import MilitaryAI
++import PlanetUtilsAI
++import PolicyAI
++import PriorityAI
++import ProductionAI
++import ResearchAI
++import ResourcesAI
++import ShipDesignAI
++import TechsListsAI
++from AIDependencies import INVALID_ID
++from aistate_interface import create_new_aistate, get_aistate, load_aistate
++from character.character_module import Aggression
++from character.character_strings_module import (
++    get_trait_name_aggression,
++    possible_capitals,
++)
++from common.handlers import init_handlers
++from common.listeners import listener
++from empire.survey_universe import survey_universe
++from expansion_plans.expansion_plans_implementation import initialise_expansion_plans
++from freeorion_tools import chat_human
++from freeorion_tools.timers import AITimer
++from generate_orders import (
++    empire_is_ok,
++    greet_on_first_turn,
++    print_existing_rules,
++    print_starting_intro,
++    replay_turn_after_load,
++    set_game_turn_seed,
++    update_resource_pool,
++)
++
++initialise_expansion_plans()
++
++turn_timer = AITimer("full turn")
++
++user_dir = fo.getUserDataDir()
++debug("Path to folder for user specific data: %s" % user_dir)
++debug("Python paths %s" % sys.path)
++
++
++diplomatic_corp = None
++
++
++def error_handler(func):
++    """Decorator that logs any exception in decorated function, then re-raises"""
++
++    @wraps(func)
++    def _error_handler(*args, **kwargs):
++        try:
++            res = func(*args, **kwargs)
++            return res
++        except Exception as e:
++            error("Exception %s occurred during %s", e, func.__name__, exc_info=True)
++            raise
++
++    return _error_handler
++
++
++def _pre_game_start(empire_id):
++    """
++    Configuration that should be done before AI start operating.
++    """
++    aistate = get_aistate()
++    aggression_trait = aistate.character.get_trait(Aggression)
++    diplomatic_corp_configs = {
++        fo.aggression.beginner: DiplomaticCorp.BeginnerDiplomaticCorp,
++        fo.aggression.maniacal: DiplomaticCorp.ManiacalDiplomaticCorp,
++    }
++    global diplomatic_corp
++    diplomatic_corp = diplomatic_corp_configs.get(aggression_trait.key, DiplomaticCorp.DiplomaticCorp)()
++    TechsListsAI.test_tech_integrity()
++    configure_debug_chat(empire_id)
++
++
++def _choose_aggression():
++    galaxy_setup_data = fo.getGalaxySetupData()
++    aggression = int(galaxy_setup_data.maxAIAggression)
++
++    if aggression > 0:
++        rng = random.Random()
++        galaxy_seed = hash(galaxy_setup_data.seed)
++        empire_seed = 3 * hash(fo.getEmpire().name)
++        rng.seed(galaxy_seed * empire_seed)
++
++        random_number = rng.randint(0, 99)
++        if random_number > 74:
++            aggression -= 1
++
++    return fo.aggression(aggression)
++
++
++@error_handler
++def startNewGame():  # pylint: disable=invalid-name
++    """Called by client when a new game is started (but not when a game is loaded).
++    Should clear any pre-existing state and set up whatever is needed for AI to generate orders."""
++    empire = fo.getEmpire()
++    if empire is None:
++        fatal("This client has no empire. Ignoring new game start message.")
++        return
++
++    if empire.eliminated:
++        info("This empire has been eliminated. Ignoring new game start message.")
++        return
++    # initialize AIstate
++    debug("Initializing AI state...")
++    aistate = create_new_aistate(_choose_aggression())
++    aggression_trait = aistate.character.get_trait(Aggression)
++    debug(
++        "New game started, AI Aggression level %d (%s)"
++        % (aggression_trait.key, get_trait_name_aggression(aistate.character))
++    )
++    aistate.session_start_cleanup()
++    debug("Initialization of AI state complete!")
++    debug("Trying to rename our homeworld...")
++    planet_id = PlanetUtilsAI.get_capital()
++    universe = fo.getUniverse()
++    if planet_id != INVALID_ID:
++        planet = universe.getPlanet(planet_id)
++        new_name = " ".join([random.choice(possible_capitals(aistate.character)).strip(), planet.name])
++        debug("    Renaming to %s..." % new_name)
++        res = fo.issueRenameOrder(planet_id, new_name)
++        debug("    Result: %d; Planet is now named %s" % (res, planet.name))
++    _pre_game_start(empire.empireID)
++
++
++@error_handler
++def resumeLoadedGame(saved_state_string):  # pylint: disable=invalid-name
++    """Called by client to when resume a loaded game."""
++    debug("Resuming loaded game")
++
++    if saved_state_string == "NO_STATE_YET" and fo.currentTurn() == 1:
++        info("AI given uninitialized state-string to resume from on turn 1.")
++        info(
++            "Assuming post-universe-generation autosave before any orders were sent "
++            "and behaving as if a new game was started."
++        )
++        return startNewGame()
++
++    if fo.getEmpire() is None:
++        fatal("This client has no empire. Doing nothing to resume loaded game.")
++        return
++
++    if fo.getEmpire().eliminated:
++        info("This empire has been eliminated. Ignoring resume loaded game.")
++        return
++
++    aistate = None
++    if saved_state_string == "NOT_SET_BY_CLIENT_TYPE":
++        info("AI assigned to empire previously run by human.")
++        chat_human("We have been assigned an empire previously run by a human player. We can manage this.")
++    elif saved_state_string == "":
++        error(
++            "AI given empty state-string to resume from. "
++            "AI can continue but behaviour may be different from the previous session."
++        )
++    else:
++        try:
++            # loading saved state
++            aistate = load_aistate(saved_state_string)
++        except Exception as e:
++            error(
++                "Failed to load the AIstate from the savegame: %s"
++                " AI can continue but behaviour may be different from the previous session.",
++                e,
++                exc_info=True,
++            )
++    if aistate is None:
++        info("Creating new ai state due to failed load.")
++        aistate = create_new_aistate(_choose_aggression())
++    aistate.session_start_cleanup()
++    _pre_game_start(fo.getEmpire().empireID)
++
++
++@error_handler
++def prepareForSave():  # pylint: disable=invalid-name
++    """Called by client when the game is about to be saved, to let the Python AI know it should save any AI state
++    information, such as plans or knowledge about the game from previous turns,
++    in the state string so that they can be restored if the game is loaded."""
++    empire = fo.getEmpire()
++    if empire is None:
++        fatal("This client has no empire. Doing nothing to prepare for save.")
++        return
++
++    if empire.eliminated:
++        info("This empire has been eliminated. Save info request")
++        return
++
++    info("Preparing for game save by serializing state")
++
++    # serialize (convert to string) global state dictionary and send to AI client to be stored in save file
++    import savegame_codec
++
++    try:
++        dump_string = savegame_codec.build_savegame_string()
++        fo.setSaveStateString(dump_string)
++    except Exception as e:
++        error(
++            "Failed to encode the AIstate as save-state string. "
++            "The resulting save file should be playable but the AI "
++            "may have a different aggression. The error raised was: %s" % e,
++            exc_info=True,
++        )
++
++
++@error_handler
++def handleChatMessage(sender_id, message_text):  # pylint: disable=invalid-name
++    """Called when this player receives a chat message. sender_id is the player who sent the message, and
++    message_text is the text of the sent message."""
++    empire = fo.getEmpire()
++    if empire is None:
++        fatal("This client has no empire. Doing nothing to handle chat message.")
++        return
++
++    if empire.eliminated:
++        debug("This empire has been eliminated. Ignoring chat message")
++        return
++    process_chat_message(sender_id, message_text, diplomatic_corp)
++
++
++@error_handler
++def handleDiplomaticMessage(message):  # pylint: disable=invalid-name
++    """Called when this player receives a diplomatic message update from the server,
++    such as if another player declares war, accepts peace, or cancels a proposed peace treaty."""
++    empire = fo.getEmpire()
++    if empire is None:
++        fatal("This client has no empire. Doing nothing to handle diplomatic message.")
++        return
++
++    if empire.eliminated:
++        debug("This empire has been eliminated. Ignoring diplomatic message")
++        return
++
++    diplomatic_corp.handle_diplomatic_message(message)
++
++
++@error_handler
++def handleDiplomaticStatusUpdate(status_update: fo.diplomaticStatusUpdate):  # pylint: disable=invalid-name
++    """Called when this player receives an update about the diplomatic status between players, which may
++    or may not include this player."""
++    empire = fo.getEmpire()
++    if empire is None:
++        fatal("This client has no empire. Doing nothing to handle diplomatic status message.")
++        return
++
++    if empire.eliminated:
++        debug("This empire has been eliminated. Ignoring diplomatic status update")
++        return
++
++    diplomatic_corp.handle_diplomatic_status_update(status_update)
++
++
++generate_order_timer = AITimer("generate orders")
++
++
++@error_handler
++@listener
++def generateOrders():  # pylint: disable=invalid-name
++    """
++    Called once per turn to tell the Python AI to generate
++    and issue orders, i.e. to control its empire.
++
++    After leaving this function, the AI's turn will be finished
++    and its orders will be sent to the server.
++    """
++    turn_timer.start("AI planning")
++    print_existing_rules()
++
++    if not empire_is_ok():
++        return
++
++    DiplomaticCorp.check_gang_up()
++
++    set_game_turn_seed()
++
++    generate_order_timer.start("Update states on server")
++    # This code block is required for correct AI work.
++    update_resource_pool()
++
++    generate_order_timer.start("Prepare each turn data")
++    # results of this function are needed in many places...
++
++    greet_on_first_turn(diplomatic_corp)
++
++    if replay_turn_after_load():
++        return
++
++    survey_universe()
++
++    print_starting_intro()
++
++    aistate = get_aistate()
++    aistate.prepare_for_new_turn()
++    debug("Calling AI Modules")
++    # call AI modules
++    action_list = [
++        ShipDesignAI.Cache.update_for_new_turn,
++        PriorityAI.calculate_priorities,
++        ExplorationAI.assign_scouts_to_explore_systems,
++        ColonisationAI.assign_colony_fleets_to_colonise,
++        InvasionAI.assign_invasion_fleets_to_invade,
++        MilitaryAI.assign_military_fleets_to_systems,
++        FleetUtilsAI.generate_fleet_orders_for_fleet_missions,
++        FleetUtilsAI.issue_fleet_orders_for_fleet_missions,
++        ResearchAI.generate_research_orders,
++        ProductionAI.generate_production_orders,
++        ResourcesAI.generate_resources_orders,
++        PolicyAI.generate_policy_orders,
++    ]
++
++    for action in action_list:
++        try:
++            generate_order_timer.start(action.__name__)
++            action()
++            generate_order_timer.stop()
++        except Exception as e:
++            error(f"Exception {e} while trying to {action.__name__}", exc_info=True)
++
++    aistate.last_turn_played = fo.currentTurn()
++    generate_order_timer.stop_print_and_clear()
++    turn_timer.stop_print_and_clear()
++    turn_timer.start("Time between AI turn")
++
++
++init_handlers(fo.getOptionsDBOptionStr("ai-config"), fo.getAIDir())
+diff --git a/default/python/turn_events/foai_replay.py b/default/python/turn_events/foai_replay.py
+new file mode 100644
+index 0000000..a49d159
+--- /dev/null
++++ b/default/python/turn_events/foai_replay.py
+@@ -0,0 +1,325 @@
++"""FOAI: omniscient per-turn snapshots of the whole universe, written by the server.
++
++Files are written to $FOAI_RUN_DIR/replay/:
++  static.json        systems (positions, stars, starlanes) and galaxy setup; rewritten every turn
++  turn_NNNN.json     state of all empires, planets, fleets and fields at the START of turn NNNN
++                     (true state: no fog of war; includes monsters and natives)
++  combats_NNNN.json  (written by the server's C++ code) every combat resolved while processing turn NNNN
++The snapshots are the data source of the replay viewer (bin/fo-replay).
++"""
++import json
++import os
++import re
++
++import freeorion as fo
++
++M = fo.meterType
++
++# "Stock" meters: what combat, invasion and movement of the coming turn use up or test. When this snapshot is taken the
++# server has already run a meter ESTIMATE for the new turn, so the "current" value of these meters is a projection
++# that includes repair / regeneration / refuelling / troop growth which has not happened yet; the server throws that
++# projection away (current := initial) before it processes the turn. The value that really counts during the turn -
++# and the one the players' clients show - is therefore the "initial" value. All other meters (output, population,
++# stability, targets / maxima, supply range, speed) count with their "current" value: the empires' production,
++# research and influence of the turn are computed from them.
++# Keep this list the same as stock_meters() in bridge/foai_bridge/model.py (the agent's view).
++_STOCK = set(getattr(M, n) for n in ("structure", "defense", "shield", "troops", "fuel", "construction", "rebels") if hasattr(M, n))
++
++# Fields act on objects within radius * factor of their centre (scripting/fields/*.focs.txt: "Source.Size * 0.9").
++_FIELD_REACH = {"FLD_SUBSPACE_RIFT": 1.0}
++_FIELD_REACH_DEFAULT = 0.9
++
++_LINK = re.compile(r"<(\w+)(?: ([^<>]*))?>(.*?)</\1>", re.S)
++
++
++def _enum(v):
++    return str(v).split(".")[-1]
++
++
++def _m(obj, mt):
++    """Meter value that counts while the turn of this snapshot is processed (see _STOCK)."""
++    try:
++        if mt in _STOCK:
++            return round(obj.initialMeterValue(mt), 2)
++        return round(obj.currentMeterValue(mt), 2)
++    except Exception:
++        return 0.0
++
++
++def _named_value(key):
++    try:
++        if fo.namedRealDefined(key):
++            v = fo.getNamedReal(key)
++            return str(int(round(v))) if abs(v - round(v)) < 1e-6 else ("%.4f" % v).rstrip("0").rstrip(".")
++        if fo.namedIntDefined(key):
++            return str(fo.getNamedInt(key))
++    except Exception:
++        pass
++    return ""
++
++
++def _plain(text):
++    """FreeOrion rich text -> plain text (links replaced by their label, named values by their number)."""
++
++    def sub(m):
++        kind, ref, label = m.group(1), (m.group(2) or "").strip(), m.group(3)
++        if kind == "value":
++            return _named_value(ref) or label or ref
++        return label or ref
++
++    prev = None
++    while prev != text:
++        prev = text
++        text = _LINK.sub(sub, text)
++    return " ".join(text.split())
++
++
++_FIELD_TEXT = {}  # field type -> (display name, plain description)
++
++
++def _field_text(type_name):
++    if type_name not in _FIELD_TEXT:
++        name, desc = type_name, ""
++        try:
++            if fo.userStringExists(type_name):
++                name = _plain(fo.userString(type_name))
++            ft = fo.getFieldType(type_name)
++            key = ft.description if ft else type_name + "_DESC"
++            if fo.userStringExists(key):
++                desc = _plain(fo.userString(key))
++        except Exception:
++            pass
++        _FIELD_TEXT[type_name] = (name, desc)
++    return _FIELD_TEXT[type_name]
++
++
++def _attack(ship, design):
++    """Damage per combat bout of the ship's direct weapons with all refinements (real part meters), and
++    fighter damage per bout once all fighters are launched."""
++    total = 0.0
++    fighters = 0.0
++    try:
++        seen_hangar = False
++        for partname in design.parts:
++            if not partname:
++                continue
++            part = fo.getShipPart(partname)
++            if not part:
++                continue
++            pc = part.partClass
++            if pc == fo.shipPartClass.shortRange:
++                dmg = ship.currentPartMeterValue(M.capacity, partname)
++                shots = int(ship.currentPartMeterValue(M.secondaryStat, partname)) or 1
++                total += dmg * shots
++            elif pc == fo.shipPartClass.fighterHangar and not seen_hangar:
++                seen_hangar = True
++                fighters = ship.currentPartMeterValue(M.capacity, partname) * ship.currentPartMeterValue(M.secondaryStat, partname)
++    except Exception:
++        return round(design.attack, 1), 0.0
++    return round(total, 1), round(fighters, 1)
++
++
++def _items(mp):
++    try:
++        return [(e.key(), e.data()) for e in mp]
++    except Exception:
++        return []
++
++
++def dump_turn():
++    run_dir = os.environ.get("FOAI_RUN_DIR")
++    if not run_dir:
++        return
++    out_dir = os.path.join(run_dir, "replay")
++    os.makedirs(out_dir, exist_ok=True)
++    u = fo.get_universe()
++    turn = fo.current_turn()  # called when the new turn is fully prepared
++
++    systems = []
++    for sid in u.systemIDs:
++        s = u.getSystem(sid)
++        if not s:
++            continue
++        lanes = []
++        try:
++            lanes = [int(k) for k, _v in _items(u.getSystemNeighborsMap(sid, -1))]
++        except Exception:
++            pass
++        systems.append({"id": sid, "name": s.name, "x": round(s.x, 1), "y": round(s.y, 1), "star": _enum(s.starType), "lanes": lanes})
++    gsd = fo.get_galaxy_setup_data()
++    static = {
++        "systems": systems,
++        "width": fo.get_universe_width(),
++        "setup": {"seed": gsd.seed, "size": gsd.size, "shape": _enum(gsd.shape), "max_ai_aggression": _enum(gsd.maxAIAggression)},
++    }
++    with open(os.path.join(out_dir, "static.json"), "w") as f:
++        json.dump(static, f)
++
++    empires = []
++    for eid in fo.get_all_empires():
++        e = fo.get_empire(eid)
++        if not e:
++            continue
++        d = {
++            "id": eid,
++            "name": e.name,
++            "player": e.playerName,
++            "colour": list(e.colour) if e.colour is not None else None,
++            "capital": e.capitalID,
++            "eliminated": bool(e.eliminated),
++            "won": bool(e.won),
++        }
++        try:
++            d["pp"] = round(e.productionPoints, 2)
++            d["rp"] = round(e.resourceProduction(fo.resourceType.research), 2)
++            d["ip"] = round(e.resourceProduction(fo.resourceType.influence), 2)
++            d["ip_stockpile"] = round(e.resourceStockpile(fo.resourceType.influence), 2)
++            d["policies"] = list(e.adoptedPolicies)
++            tech_list = sorted(t for t in fo.techs() if e.techResearched(t)) if hasattr(fo, "techs") else []
++            d["techs"] = len(tech_list)
++            d["tech_list"] = tech_list
++            d["supply"] = sorted(int(s) for s in e.fleetSupplyableSystemIDs)
++            d["research_queue"] = [el.tech for el in e.researchQueue][:8]
++            d["production_queue"] = [el.name for el in e.productionQueue][:8]
++        except Exception as ex:  # keep the replay going even if an accessor is missing on the server side
++            d["error"] = str(ex)
++        try:
++            rq = []
++            for el in e.researchQueue:
++                t = fo.getTech(el.tech)
++                cost = t.researchCost(eid) if t else 0
++                rq.append({"tech": el.tech, "rp": round(el.allocation, 2), "turns_left": el.turnsLeft,
++                           "progress": round(min(1.0, e.researchProgress(el.tech) / cost), 3) if cost else 0.0})
++            d["research_detail"] = rq
++            pq = []
++            for el in e.productionQueue:
++                pq.append({"name": el.name, "kind": _enum(el.buildType), "design": el.designID, "location": el.locationID, "pp": round(el.allocation, 2),
++                           "progress": round(el.progress, 3), "turns_left": el.turnsLeft, "quantity": el.remaining, "batch": el.blocksize, "paused": bool(el.paused)})
++            d["production_detail"] = pq
++        except Exception as ex:
++            d["error_queues"] = str(ex)
++        if hasattr(fo, "empire_get_diplomacy"):
++            try:
++                d["diplomacy"] = {str(o): fo.empire_get_diplomacy(eid, o) for o in fo.get_all_empires() if o != eid}
++            except Exception as ex:
++                d["error_diplomacy"] = str(ex)
++        empires.append(d)
++
++    planets = []
++    for pid in u.planetIDs:
++        p = u.getPlanet(pid)
++        if not p:
++            continue
++        d = {"id": pid, "name": p.name, "system": p.systemID, "type": _enum(p.type), "size": _enum(p.size), "owner": p.owner, "species": p.speciesName or ""}
++        if p.owner >= 0 or p.speciesName:
++            d.update(
++                {
++                    "pop": _m(p, M.population),
++                    "industry": _m(p, M.industry),
++                    "research": _m(p, M.research),
++                    "influence": _m(p, M.influence),
++                    "happiness": _m(p, M.happiness),
++                    "defense": _m(p, M.defense),
++                    "shield": _m(p, M.shield),
++                    "troops": _m(p, M.troops),
++                    "supply": _m(p, M.supply),
++                    "target_pop": _m(p, M.targetPopulation),
++                    "target_industry": _m(p, M.targetIndustry),
++                    "target_research": _m(p, M.targetResearch),
++                    "target_influence": _m(p, M.targetInfluence),
++                    "target_happiness": _m(p, M.targetHappiness),
++                    "max_defense": _m(p, M.maxDefense),
++                    "max_shield": _m(p, M.maxShield),
++                    "max_troops": _m(p, M.maxTroops),
++                    "focus": p.focus or "",
++                    "buildings": [u.getBuilding(b).buildingTypeName for b in p.buildingIDs if u.getBuilding(b)],
++                }
++            )
++        try:
++            sp = list(p.specials)
++            if sp:
++                d["specials"] = sp
++        except Exception:
++            pass
++        planets.append(d)
++
++    fleets = []
++    for fid in u.fleetIDs:
++        fl = u.getFleet(fid)
++        if not fl or fl.empty:
++            continue
++        ships = []
++        for shid in fl.shipIDs:
++            s = u.getShip(shid)
++            if not s:
++                continue
++            design = s.design
++            attack, fighter_attack = _attack(s, design) if design else (0.0, 0.0)
++            ships.append(
++                {
++                    "id": shid,
++                    "name": s.name,
++                    "design": design.name if design else "?",
++                    "hp": _m(s, M.structure),
++                    "max_hp": _m(s, M.maxStructure),
++                    "attack": attack,
++                    "fighter_attack": fighter_attack,
++                    "shield": _m(s, M.shield),
++                    "armed": bool(s.isArmed),
++                    "troops": round(s.troopCapacity, 1),
++                    "colony": bool(s.canColonize),
++                    "fuel": _m(s, M.fuel),
++                    "species": s.speciesName or "",
++                }
++            )
++        fleets.append(
++            {
++                "id": fid,
++                "name": fl.name,
++                "owner": fl.owner,
++                "x": round(fl.x, 1),
++                "y": round(fl.y, 1),
++                "system": fl.systemID,
++                "dest": fl.finalDestinationID,
++                "next": fl.nextSystemID,
++                "stance": _enum(fl.aggression).replace("FLEET_", "").lower(),
++                "speed": round(fl.speed, 1),
++                "monster": bool(fl.hasMonsters),
++                "ships": ships,
++            }
++        )
++
++    fields = []
++    for fid in u.fieldIDs:
++        fld = u.getField(fid)
++        if not fld:
++            continue
++        try:
++            tname = fld.fieldTypeName
++            name, desc = _field_text(tname)
++            # the size meter is the radius. Its "initial" value is the one the field's effects are scoped with (and
++            # the one the clients show); "current" already holds the growth / shrinking of the coming turn.
++            radius = fld.initialMeterValue(M.size)
++            fields.append(
++                {
++                    "id": fid,
++                    "type": tname,
++                    "name": name,
++                    "x": round(fld.x, 1),
++                    "y": round(fld.y, 1),
++                    "radius": round(radius, 1),
++                    "effect_radius": round(radius * _FIELD_REACH.get(tname, _FIELD_REACH_DEFAULT), 1),
++                    "speed": round(fld.currentMeterValue(M.speed), 1),
++                    "system": fld.systemID,
++                    "age": max(0, min(fld.ageInTurns, turn)),  # fields made with the galaxy report a huge age
++                    "effect": desc,
++                }
++            )
++        except Exception as ex:  # never lose the snapshot because of a field
++            fields.append({"id": fid, "error": str(ex)})
++
++    snap = {"turn": turn, "empires": empires, "planets": planets, "fleets": fleets, "fields": fields}
++    tmp = os.path.join(out_dir, "turn_%04d.json.tmp" % turn)
++    with open(tmp, "w") as f:
++        json.dump(snap, f)
++    os.replace(tmp, os.path.join(out_dir, "turn_%04d.json" % turn))
+diff --git a/default/python/turn_events/turn_events.py b/default/python/turn_events/turn_events.py
+index 9cbc9d0..53c6e76 100644
+--- a/default/python/turn_events/turn_events.py
++++ b/default/python/turn_events/turn_events.py
+@@ -11,9 +11,18 @@ from random import choice, random, uniform
+ from universe_tables import MONSTER_FREQUENCY
+ 
+ 
++def foai_snapshot():
++    """FOAI: called by the server when a turn is fully processed (and at game start / load)."""
++    try:
++        import foai_replay
++
++        foai_replay.dump_turn()
++    except Exception as e:
++        print("FOAI replay dump failed:", e, file=sys.stderr)
++
++
+ def execute_turn_events():
+     print("Executing turn events for turn", fo.current_turn())
+-
+     # creating fields
+     systems = fo.get_systems()
+     radius = fo.get_universe_width() / 2.0
+diff --git a/default/stringtables/en.txt b/default/stringtables/en.txt
+index 866b452..04904f1 100644
+--- a/default/stringtables/en.txt
++++ b/default/stringtables/en.txt
+@@ -7973,7 +7973,7 @@ SITREP_PLANET_DEPOPULATED_LABEL
+ Planet Destroyed
+ 
+ SITREP_PLANET_ANNEXED
+-%planet% has been annexed by %empire%.
++%planet% has been annexed by %empire:annexer%.
+ 
+ SITREP_PLANET_ANNEXED_LABEL
+ Neutral Planet Annexed
+diff --git a/python/EmpireWrapper.cpp b/python/EmpireWrapper.cpp
+index 6882d25..2f08f89 100644
+--- a/python/EmpireWrapper.cpp
++++ b/python/EmpireWrapper.cpp
+@@ -469,6 +469,7 @@ namespace FreeOrionPython {
+             .add_property("prerequisites",          make_function(&Tech::Prerequisites,     py::return_internal_reference<>()))
+             .add_property("unlockedTechs",          make_function(&Tech::UnlockedTechs,     py::return_internal_reference<>()))
+             .add_property("unlockedItems",          make_function(&Tech::UnlockedItems,     py::return_internal_reference<>()))
++            .def("dump",                            +[](const Tech& t) -> std::string { return t.Dump(0); }, "FOAI: the scripted definition (effects included) as text.")
+             .def("recursivePrerequisites",          +[](const Tech& tech, int empire_id) -> std::vector<std::string> { return GetTechManager().RecursivePrereqs(tech.Name(), empire_id, ScriptingContext{}); },
+                                                     py::return_value_policy<py::return_by_value>())
+         ;
+@@ -508,6 +509,7 @@ namespace FreeOrionPython {
+             .def("adoptionCost",                    +[](const Policy& p)                       { return p.AdoptionCost(AppEmpireID(), ScriptingContext{}); })
+             .def("adoptionCost",                    +[](const Policy& p, const Empire& empire) { return p.AdoptionCost(empire.EmpireID(), ScriptingContext{}); })
+             .def("adoptionCost",                    +[](const Policy& p, int empire_id)        { return p.AdoptionCost(empire_id, ScriptingContext{}); })
++            .def("dump",                            +[](const Policy& p) -> std::string { return p.Dump(0); }, "FOAI: the scripted definition (effects included) as text.")
+         ;
+ 
+         def("getPolicy",
+diff --git a/server/ServerApp.cpp b/server/ServerApp.cpp
+index 8056a40..6841bee 100644
+--- a/server/ServerApp.cpp
++++ b/server/ServerApp.cpp
+@@ -1,5 +1,7 @@
+ #include "ServerApp.h"
+ 
++#include <set>
++#include <algorithm>
+ #include <ctime>
+ #include <numeric>
+ #include <stdexcept>
+@@ -294,6 +296,12 @@ void ServerApp::CreateAIClients(const std::vector<PlayerSetupData>& player_setup
+     } else {
+         DebugLogger() << "ai-config not set.";
+     }
++    // FOAI: AI clients must use the same ports as this server, so several
++    // games can run side by side on different ports
++    args.push_back("--network.message.port");
++    args.push_back(std::to_string(GetOptionsDB().Get<int>("network.message.port")));
++    args.push_back("--network.discovery.port");
++    args.push_back(std::to_string(GetOptionsDB().Get<int>("network.discovery.port")));
+     std::string ai_log_dir = GetOptionsDB().Get<std::string>("ai-log-dir");
+     if (!ai_log_dir.empty()) {
+         args.push_back("--ai-log-dir");
+@@ -844,6 +852,8 @@ void ServerApp::NewGameInitConcurrentWithJoiners(
+                         m_cached_empire_annexation_costs, m_cached_empire_policy_adoption_costs,
+                         m_cached_empire_production_costs_times);
+     m_universe.UpdateStatRecords(context);
++
++    ExecuteFoaiSnapshot(); // FOAI: replay snapshot of turn 1
+ }
+ 
+ bool ServerApp::NewGameInitVerifyJoiners(const std::vector<PlayerSetupData>& player_setup_data) {
+@@ -1488,6 +1498,8 @@ void ServerApp::LoadGameInit(const std::vector<PlayerSaveGameData>& player_save_
+     }
+ 
+ 
++    ExecuteFoaiSnapshot(); // FOAI: replay snapshot of the loaded turn
++
+     // assemble player state information, and send game start messages
+     DebugLogger() << "ServerApp::CommonGameInit: Sending GameStartMessages to players";
+ 
+@@ -1681,6 +1693,18 @@ void ServerApp::GenerateUniverse(std::map<int, PlayerSetupData>& player_setup_da
+     m_universe.UpdateEmpireObjectVisibilities(context);
+ }
+ 
++void ServerApp::ExecuteFoaiSnapshot() { // FOAI
++    if (!std::getenv("FOAI_RUN_DIR"))
++        return;
++    try {
++        m_python_server.SetCurrentDir(GetPythonTurnEventsDir());
++        m_python_server.ExecuteFoaiSnapshot();
++    } catch (const boost::python::error_already_set&) {
++        m_python_server.HandleErrorAlreadySet();
++        ErrorLogger() << "FOAI: replay snapshot failed";
++    }
++}
++
+ void ServerApp::ExecuteScriptedTurnEvents() {
+     bool success(false);
+     try {
+@@ -4441,6 +4465,140 @@ void ServerApp::PreCombatProcessTurns() {
+     }
+ }
+ 
++namespace { // FOAI: omniscient combat record for the replay
++    std::string FoaiJsonEscape(const std::string& in) {
++        std::string out;
++        out.reserve(in.size() + 8);
++        for (unsigned char c : in) {
++            switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (c < 0x20) { char buf[8]; snprintf(buf, sizeof(buf), "\\u%04x", c); out += buf; }
++                else out += static_cast<char>(c);
++            }
++        }
++        return out;
++    }
++
++    struct FoaiObjTally { double dealt = 0.0, taken = 0.0; int shots = 0, hits_taken = 0; bool destroyed = false; };
++
++    void FoaiWalkCombatEvents(const std::vector<ConstCombatEventPtr>& events,
++                              std::map<int, FoaiObjTally>& tally,
++                              std::map<int, std::map<int, double>>& empire_damage,   // attacker empire -> target empire -> damage
++                              std::map<int, int>& fighters_launched,
++                              std::map<int, int>& fighters_destroyed,
++                              int& bouts, std::set<int>& fire_bouts)
++    {
++        for (const auto& ev : events) {
++            if (!ev) continue;
++            if (auto wf = std::dynamic_pointer_cast<const WeaponFireEvent>(ev)) {
++                auto& a = tally[wf->attacker_id];
++                fire_bouts.insert(wf->bout);
++                a.shots++;
++                a.dealt += wf->damage;
++                auto& t = tally[wf->target_id];
++                t.hits_taken++;
++                t.taken += wf->damage;
++                empire_damage[wf->attacker_owner_id][wf->target_owner_id] += wf->damage;
++            } else if (auto inc = std::dynamic_pointer_cast<const IncapacitationEvent>(ev)) {
++                tally[inc->object_id].destroyed = true;
++            } else if (auto fl = std::dynamic_pointer_cast<const FighterLaunchEvent>(ev)) {
++                fighters_launched[fl->fighter_owner_empire_id] += fl->number_launched;
++            } else if (std::dynamic_pointer_cast<const BoutEvent>(ev)) {
++                bouts += 1; // one BoutEvent per combat bout
++            }
++            if (!ev->AreSubEventsEmpty(ALL_EMPIRES))
++                FoaiWalkCombatEvents(ev->SubEvents(ALL_EMPIRES), tally, empire_damage,
++                                     fighters_launched, fighters_destroyed, bouts, fire_bouts);
++        }
++    }
++
++    void FoaiWriteCombats(const std::vector<CombatInfo>& combats, int turn) {
++        const char* run_dir = std::getenv("FOAI_RUN_DIR");
++        if (!run_dir || combats.empty())
++            return;
++        try {
++            const auto dir = boost::filesystem::path(run_dir) / "replay";
++            boost::filesystem::create_directories(dir);
++            char name[64];
++            snprintf(name, sizeof(name), "combats_%04d.json", turn);
++            boost::filesystem::ofstream ofs(dir / name);
++            ofs << "[";
++            bool first_combat = true;
++            for (const CombatInfo& ci : combats) {
++                std::map<int, FoaiObjTally> tally;
++                std::map<int, std::map<int, double>> empire_damage;
++                std::map<int, int> launched, fdestroyed;
++                int bouts = 0;
++                std::set<int> fire_bouts;
++                FoaiWalkCombatEvents(std::vector<ConstCombatEventPtr>{ci.combat_events.begin(), ci.combat_events.end()},
++                                     tally, empire_damage, launched, fdestroyed, bouts, fire_bouts);
++                if (!first_combat) ofs << ",";
++                first_combat = false;
++                const auto sys = ci.GetSystem();
++                ofs << "\n{\"turn\":" << turn << ",\"system\":" << ci.system_id
++                    << ",\"system_name\":\"" << FoaiJsonEscape(sys ? sys->Name() : "") << "\""
++                    << ",\"bouts\":" << bouts << ",\"bouts_with_fire\":" << fire_bouts.size() << ",\"empires\":[";
++                bool first = true;
++                for (int e : ci.empire_ids) { ofs << (first ? "" : ",") << e; first = false; }
++                ofs << "],\"damage\":[";
++                first = true;
++                for (const auto& [att, targets] : empire_damage)
++                    for (const auto& [tgt, dmg] : targets) {
++                        ofs << (first ? "" : ",") << "{\"from\":" << att << ",\"to\":" << tgt << ",\"damage\":" << dmg << "}";
++                        first = false;
++                    }
++                ofs << "],\"fighters_launched\":{";
++                first = true;
++                for (const auto& [e, n] : launched) { ofs << (first ? "" : ",") << "\"" << e << "\":" << n; first = false; }
++                ofs << "},\"objects\":[";
++                first = true;
++                for (const auto* obj : ci.objects.allRaw()) {
++                    if (!obj) continue;
++                    const auto type = obj->ObjectType();
++                    if (type != UniverseObjectType::OBJ_SHIP && type != UniverseObjectType::OBJ_PLANET)
++                        continue;
++                    const auto it = tally.find(obj->ID());
++                    const bool destroyed = (ci.destroyed_object_ids.count(obj->ID()) > 0);
++                    if (it == tally.end() && !destroyed && type == UniverseObjectType::OBJ_PLANET)
++                        continue; // uninvolved planet
++                    FoaiObjTally t = it != tally.end() ? it->second : FoaiObjTally{};
++                    std::string design;
++                    double hp = 0.0, max_hp = 0.0;
++                    if (type == UniverseObjectType::OBJ_SHIP) {
++                        const auto* ship = static_cast<const Ship*>(obj);
++                        if (const auto* d = ci.universe.GetShipDesign(ship->DesignID()))
++                            design = d->Name(false);
++                        if (const auto* m = obj->GetMeter(MeterType::METER_STRUCTURE)) hp = m->Current();
++                        if (const auto* m = obj->GetMeter(MeterType::METER_MAX_STRUCTURE)) max_hp = m->Current();
++                    } else {
++                        if (const auto* m = obj->GetMeter(MeterType::METER_DEFENSE)) hp = m->Current();
++                        if (const auto* m = obj->GetMeter(MeterType::METER_MAX_DEFENSE)) max_hp = m->Current();
++                    }
++                    ofs << (first ? "" : ",") << "\n {\"id\":" << obj->ID()
++                        << ",\"kind\":\"" << (type == UniverseObjectType::OBJ_SHIP ? "ship" : "planet") << "\""
++                        << ",\"name\":\"" << FoaiJsonEscape(obj->Name()) << "\""
++                        << ",\"owner\":" << obj->Owner()
++                        << ",\"design\":\"" << FoaiJsonEscape(design) << "\""
++                        << ",\"hp_after\":" << std::max(0.0, hp) << ",\"max_hp\":" << max_hp
++                        << ",\"damage_dealt\":" << t.dealt << ",\"damage_taken\":" << t.taken
++                        << ",\"shots\":" << t.shots << ",\"hits_taken\":" << t.hits_taken
++                        << ",\"destroyed\":" << ((destroyed || t.destroyed) ? "true" : "false") << "}";
++                    first = false;
++                }
++                ofs << "]}";
++            }
++            ofs << "\n]\n";
++        } catch (const std::exception& e) {
++            ErrorLogger() << "FOAI: could not write combat record: " << e.what();
++        }
++    }
++}
++
+ void ServerApp::ProcessCombats() {
+     ScopedTimer timer("ServerApp::ProcessCombats");
+     DebugLogger() << "ServerApp::ProcessCombats";
+@@ -4466,6 +4624,8 @@ void ServerApp::ProcessCombats() {
+         AutoResolveCombat(combat_info);
+     }
+ 
++    FoaiWriteCombats(combats, context.current_turn); // FOAI
++
+     BackProjectSystemCombatInfoObjectMeters(combats);
+ 
+     UpdateEmpireCombatDestructionInfo(combats, context);
+@@ -4794,6 +4954,8 @@ void ServerApp::PostCombatProcessTurns() {
+ 
+     m_universe.ObfuscateIDGenerator();
+ 
++    ExecuteFoaiSnapshot(); // FOAI: omniscient replay snapshot of the new turn
++
+     DebugLogger() << "ServerApp::PostCombatProcessTurns Sending turn updates to players";
+     // send new-turn updates to all players
+     // exclude those without empire and who are not Observer or Moderator
+diff --git a/server/ServerApp.h b/server/ServerApp.h
+index 1da3b6e..53b601e 100644
+--- a/server/ServerApp.h
++++ b/server/ServerApp.h
+@@ -253,6 +253,7 @@ private:
+       * Supposed to be called every turn so it can be used by content scripters to
+       * implement user customizable turn events. */
+     void ExecuteScriptedTurnEvents();
++    void ExecuteFoaiSnapshot(); // FOAI
+ 
+     void CleanupAIs();   ///< cleans up AI processes: kills the process and empties the container of AI processes
+ 
+diff --git a/server/ServerFSM.cpp b/server/ServerFSM.cpp
+index d074471..e8b9eb4 100644
+--- a/server/ServerFSM.cpp
++++ b/server/ServerFSM.cpp
+@@ -1,5 +1,7 @@
+ #include "ServerFSM.h"
+ 
++#include <cstdlib>
++
+ #include "SaveLoad.h"
+ #include "ServerApp.h"
+ #include "ServerNetworking.h"
+@@ -794,6 +796,17 @@ sc::result Idle::react(const Hostless&) {
+                 player_setup_data.starting_species_name = sm.RandomPlayableSpeciesName();
+             else
+                 player_setup_data.starting_species_name = sm.SequentialPlayableSpeciesName(ai_next_index);
++            // FOAI: allow forcing species / empire name of AI slot N through the
++            // environment variables FOAI_SPECIES_N and FOAI_EMPIRE_NAME_N
++            {
++                const std::string slot = std::to_string(ai_next_index - 1);
++                if (const char* forced_species = std::getenv(("FOAI_SPECIES_" + slot).c_str()))
++                    if (forced_species[0] != 0)
++                        player_setup_data.starting_species_name = forced_species;
++                if (const char* forced_name = std::getenv(("FOAI_EMPIRE_NAME_" + slot).c_str()))
++                    if (forced_name[0] != 0)
++                        player_setup_data.empire_name = forced_name;
++            }
+ 
+             lobby_data->players.emplace_back(Networking::INVALID_PLAYER_ID, std::move(player_setup_data));
+         }
+diff --git a/server/ServerFramework.cpp b/server/ServerFramework.cpp
+index 856818f..c798eea 100644
+--- a/server/ServerFramework.cpp
++++ b/server/ServerFramework.cpp
+@@ -316,6 +316,15 @@ auto PythonServer::CreateUniverse(std::map<int, PlayerSetupData>& player_setup_d
+     return f(py_player_setup_data);
+ }
+ 
++auto PythonServer::ExecuteFoaiSnapshot() -> bool // FOAI
++{
++    if (!PyObject_HasAttrString(m_python_module_turn_events.ptr(), "foai_snapshot"))
++        return false;
++    py::object f = m_python_module_turn_events.attr("foai_snapshot");
++    f();
++    return true;
++}
++
+ auto PythonServer::ExecuteTurnEvents() -> bool
+ {
+     py::object f = m_python_module_turn_events.attr("execute_turn_events");
+diff --git a/server/ServerFramework.h b/server/ServerFramework.h
+index 3746eb3..e18fb1a 100644
+--- a/server/ServerFramework.h
++++ b/server/ServerFramework.h
+@@ -17,6 +17,7 @@ public:
+     bool InitModules() override;
+ 
+     bool CreateUniverse(std::map<int, PlayerSetupData>& player_setup_data); // Wraps call to the main Python universe generator function
++    bool ExecuteFoaiSnapshot();  // FOAI: calls turn_events.foai_snapshot() if present
+     bool ExecuteTurnEvents();    // Wraps call to the main Python turn events function
+     bool IsRequireAuthOrReturnRoles(const std::string& player_name, const std::string& ip_address, bool &result, Networking::AuthRoles& roles) const; // Wraps call to AuthProvider's method is_require_auth
+     bool IsSuccessAuthAndReturnRoles(const std::string& player_name, const std::string& auth, bool &result, Networking::AuthRoles& roles) const; // Wraps call to AuthProvider's method is_success_auth
+diff --git a/server/ServerWrapper.cpp b/server/ServerWrapper.cpp
+index d7a7408..bdf0646 100644
+--- a/server/ServerWrapper.cpp
++++ b/server/ServerWrapper.cpp
+@@ -356,6 +356,17 @@ namespace {
+     void EmpireSetDiplomacy(int empire1_id, int empire2_id, DiplomaticStatus status)
+     { ScriptingContext{}.Empires().SetDiplomaticStatus(empire1_id, empire2_id, status); }
+ 
++    // FOAI: diplomatic status between two empires as text, for the replay snapshots
++    auto EmpireGetDiplomacy(int empire1_id, int empire2_id) -> std::string
++    {
++        switch (ScriptingContext{}.Empires().GetDiplomaticStatus(empire1_id, empire2_id)) {
++        case DiplomaticStatus::DIPLO_WAR:    return "war";
++        case DiplomaticStatus::DIPLO_PEACE:  return "peace";
++        case DiplomaticStatus::DIPLO_ALLIED: return "allied";
++        default:                             return "";
++        }
++    }
++
+     // Wrapper for preunlocked items
+     auto LoadUnlockableItemList() -> py::list
+     {
+@@ -1393,6 +1404,7 @@ namespace FreeOrionPython {
+         py::def("empire_add_ship_design",           EmpireAddShipDesign);
+         py::def("empire_set_stockpile",             EmpireSetStockpile);
+         py::def("empire_set_diplomacy",             EmpireSetDiplomacy);
++        py::def("empire_get_diplomacy",             EmpireGetDiplomacy);
+ 
+         py::def("design_create",                    ShipDesignCreate);
+         py::def("design_get_premade_list",          ShipDesignGetPremadeList);
+-- 
+2.43.0
+

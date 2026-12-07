@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__FOAI_TITLE__</title>
+<style>
+.viz-root {
+  color-scheme: dark;
+  --surface-0: #111111;
+  --surface-1: #191919;
+  --surface-2: #232323;
+  --border: #353535;
+  --grid: #2e2e2e;
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --neutral: #9c9c9c;
+  --critical: #dc3c3d;
+  --warning: #fbb315;
+  --good: #0aac23;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--surface-0); color: var(--text-primary); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; display: flex; flex-direction: column; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 8px 12px; background: var(--surface-1); border-bottom: 1px solid var(--border); }
+header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+header .setup { color: var(--text-secondary); }
+.controls { display: flex; align-items: center; gap: 6px; flex: 1 1 420px; min-width: 300px; }
+.controls input[type=range] { flex: 1; accent-color: #338ced; }
+button, select { background: var(--surface-2); color: var(--text-primary); border: 1px solid var(--border); border-radius: 4px; padding: 3px 8px; font: inherit; cursor: pointer; }
+button:hover { border-color: var(--text-secondary); }
+button.on { border-color: #338ced; }
+.turnlabel { font-variant-numeric: tabular-nums; min-width: 92px; text-align: right; font-weight: 600; white-space: nowrap; }
+.toggles { display: flex; gap: 10px; color: var(--text-secondary); }
+.toggles label { cursor: pointer; white-space: nowrap; }
+main { flex: 1; display: flex; min-height: 0; }
+#mapwrap { flex: 1 1 55%; position: relative; min-width: 0; background: var(--surface-0); }
+#map { width: 100%; height: 100%; display: block; cursor: grab; }
+#map.drag { cursor: grabbing; }
+aside { flex: 0 0 44%; max-width: 760px; min-width: 380px; display: flex; flex-direction: column; background: var(--surface-1); border-left: 1px solid var(--border); min-height: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.chip { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex: none; }
+.tag { color: var(--text-secondary); font-size: 11px; border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; }
+.tabs { display: flex; border-bottom: 1px solid var(--border); }
+.tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 7px 12px; color: var(--text-secondary); }
+.tabs button.on { color: var(--text-primary); border-bottom-color: #338ced; }
+.panel { flex: 1; overflow: auto; padding: 10px 12px; display: none; }
+.panel.on { display: block; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 3px 4px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--text-secondary); font-weight: 500; position: sticky; top: -10px; background: var(--surface-1); }
+th:first-child, td:first-child { text-align: left; }
+td.l, th.l { text-align: left; }
+td.wrap { white-space: normal; }
+h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-secondary); margin: 14px 0 6px; font-weight: 600; }
+h3:first-child { margin-top: 0; }
+.muted { color: var(--text-secondary); }
+.dead { text-decoration: line-through; color: var(--text-secondary); }
+ul.ev { list-style: none; margin: 0; padding: 0; }
+ul.ev li { padding: 3px 0 3px 18px; border-bottom: 1px solid var(--grid); position: relative; }
+ul.ev li .ic { position: absolute; left: 0; top: 3px; width: 14px; text-align: center; color: var(--text-secondary); }
+ul.ev li.combat .ic, ul.ev li.eliminated .ic { color: var(--critical); }
+ul.ev li a { color: #84b9f3; cursor: pointer; text-decoration: none; margin-right: 6px; font-variant-numeric: tabular-nums; }
+.cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.fail { color: var(--critical); }
+.charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px 16px; }
+.chart h4 { margin: 0 0 2px; font-size: 12px; font-weight: 600; }
+.chart svg { width: 100%; height: auto; display: block; cursor: crosshair; }
+.chart text { fill: var(--text-secondary); font-size: 10px; }
+#tip, #ctip { position: fixed; pointer-events: none; background: #000000ee; border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font-size: 12px; max-width: 420px; display: none; z-index: 10; }
+#tip b, #ctip b { font-weight: 600; }
+#tip .row, #ctip .row { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+#ctip .v { margin-left: auto; padding-left: 14px; font-variant-numeric: tabular-nums; }
+.sysname { fill: var(--text-secondary); font-size: 7px; pointer-events: none; }
+.hint { position: absolute; left: 0; right: 0; bottom: 0; padding: 4px 10px; background: #111111e6; border-top: 1px solid var(--border); color: var(--text-secondary); font-size: 11px; pointer-events: none; }
+details { margin: 4px 0; }
+#p-selection table { display: block; overflow-x: auto; max-width: 100%; }
+#p-selection td, #p-selection th { padding: 3px 3px; }
+summary { cursor: pointer; }
+#err { padding: 30px; color: var(--critical); display: none; }
+.fieldname { fill: var(--text-secondary); font-size: 7px; font-style: italic; pointer-events: none; }
+.warnline { color: var(--warning); }
+.reply { color: var(--text-secondary); }
+/* narrow windows (phone, side-by-side): the map goes above the panel and the page scrolls as a whole */
+@media (max-width: 900px) {
+  html, body { height: auto; }
+  body { display: block; }
+  header { gap: 6px 10px; }
+  .controls { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; }
+  .controls input[type=range] { order: 9; flex: 1 1 100%; }
+  .turnlabel { min-width: 0; margin-left: auto; }
+  .toggles { flex-wrap: wrap; gap: 4px 10px; }
+  main { display: block; }
+  #mapwrap { height: min(72vh, 100vw); min-height: 280px; display: flex; flex-direction: column; }
+  #map { flex: 1; min-height: 0; height: auto; }
+  .hint { position: static; flex: none; }
+  aside { max-width: none; min-width: 0; border-left: 0; border-top: 1px solid var(--border); }
+  .tabs { overflow-x: auto; }
+  .panel { overflow-x: auto; overflow-y: visible; }
+  th { position: static; }
+  #tip, #ctip { max-width: calc(100vw - 16px); }
+}
+</style>
+</head>
+<body class="viz-root">
+<header>
+  <h1 id="title">FreeOrion replay</h1>
+  <span class="setup" id="setup"></span>
+  <div class="controls">
+    <button id="bfirst" title="First turn">|&lt;</button>
+    <button id="bprev" title="Previous turn (Left arrow)">&lt;</button>
+    <button id="bplay" title="Play / pause (Space)">Play</button>
+    <button id="bnext" title="Next turn (Right arrow)">&gt;</button>
+    <button id="blast" title="Last turn">&gt;|</button>
+    <input type="range" id="slider" min="0" max="0" value="0" aria-label="Turn">
+    <span class="turnlabel" id="turnlabel"></span>
+    <select id="speed" title="Playback speed" aria-label="Playback speed">
+      <option value="800">slow</option><option value="350" selected>normal</option><option value="120">fast</option>
+    </select>
+  </div>
+  <div class="toggles">
+    <label><input type="checkbox" id="tnames" checked> names</label>
+    <label><input type="checkbox" id="tsupply" checked> supply range</label>
+    <label><input type="checkbox" id="tfleets" checked> fleets</label>
+    <label><input type="checkbox" id="tfields" checked> fields</label>
+  </div>
+</header>
+<div id="err"></div>
+<main>
+  <div id="mapwrap">
+    <svg id="map" xmlns="http://www.w3.org/2000/svg"><g id="view">
+      <g id="lsupply"></g><g id="lfields"></g><g id="llanes"></g><g id="lmoves"></g><g id="lsys"></g><g id="lown"></g><g id="lfleets"></g><g id="lcombat"></g><g id="lfieldnames"></g><g id="lnames"></g><g id="lhit"></g>
+    </g></svg>
+    <div class="hint">drag to pan, wheel to zoom, click a system &middot; ring = planets owned &middot; triangle = fleet (filled = armed) &middot; diamond = monsters &middot; red cross = combat &middot; dashed circle = field</div>
+  </div>
+  <aside>
+    <div class="legend" id="legend"></div>
+    <div class="tabs" id="tabs">
+      <button data-tab="overview" class="on">Empires</button>
+      <button data-tab="charts">Charts</button>
+      <button data-tab="events">Events</button>
+      <button data-tab="agent">Agent</button>
+      <button data-tab="selection">System</button>
+    </div>
+    <div class="panel on" id="p-overview"></div>
+    <div class="panel" id="p-charts"></div>
+    <div class="panel" id="p-events"></div>
+    <div class="panel" id="p-agent"></div>
+    <div class="panel" id="p-selection"><span class="muted">Click a system on the map.</span></div>
+  </aside>
+</main>
+<div id="tip"></div><div id="ctip"></div>
+<script id="data" type="application/octet-stream">__FOAI_DATA__</script>
+<script>
+"use strict";
+let R = null;            // replay bundle
+let ti = 0;              // index into R.turns
+let sel = null;          // selected system id
+let timer = null;
+const E = {};            // empire id -> info
+const SYS = {};          // system id -> static
+const PST = {};          // planet id -> static
+const SYSPL = {};        // system id -> [planet ids]
+const NEUTRAL = "#9c9c9c";
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const f1 = x => (x == null ? "-" : (Math.abs(x) >= 1000 ? Math.round(x).toLocaleString("en") : (Math.round(x * 10) / 10).toString()));
+const col = id => (E[id] ? E[id].colour : NEUTRAL);
+const ename = id => (E[id] ? E[id].name : (id === -1 ? "unowned" : "empire " + id));
+const sw = id => '<span class="sw" style="background:' + col(id) + '"></span>';
+
+async function load() {
+  const b64 = $("data").textContent.trim();
+  const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const stream = new Blob([bin]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return await new Response(stream).json();
+}
+
+function init() {
+  R.empires.forEach(e => { E[e.id] = e; });
+  R.static.systems.forEach(s => { SYS[s.id] = s; SYSPL[s.id] = []; });
+  R.static.planets.forEach(p => { PST[p.id] = p; (SYSPL[p.system] = SYSPL[p.system] || []).push(p.id); });
+  const agents = new Set(Object.keys(R.agents || {}));
+  $("title").textContent = "FreeOrion replay: " + R.game;
+  const su = R.static.setup || {};
+  $("setup").textContent = R.static.systems.length + " systems, " + R.empires.length + " empires, seed " + (su.seed || "?") + ", AI aggression " + (su.max_ai_aggression || "?");
+  $("legend").innerHTML = R.empires.map(e => '<span class="chip">' + sw(e.id) + esc(e.name) + ' <span class="muted">' + esc(e.player || "") + "</span>" + (agents.has(e.player) ? ' <span class="tag">agent</span>' : "") + "</span>").join("") + '<span class="chip"><span class="sw" style="background:' + NEUTRAL + '"></span><span class="muted">monsters / natives</span></span>';
+  const sl = $("slider");
+  sl.max = R.turns.length - 1;
+  sl.addEventListener("input", () => setTurn(+sl.value));
+  $("bfirst").onclick = () => setTurn(0);
+  $("blast").onclick = () => setTurn(R.turns.length - 1);
+  $("bprev").onclick = () => setTurn(ti - 1);
+  $("bnext").onclick = () => setTurn(ti + 1);
+  $("bplay").onclick = togglePlay;
+  ["tnames", "tsupply", "tfleets", "tfields"].forEach(id => $(id).addEventListener("change", drawTurn));
+  document.addEventListener("keydown", ev => {
+    if (ev.target.tagName === "INPUT" && ev.target.type !== "range" && ev.target.type !== "checkbox") return;
+    if (ev.key === "ArrowLeft") { setTurn(ti - 1); ev.preventDefault(); }
+    else if (ev.key === "ArrowRight") { setTurn(ti + 1); ev.preventDefault(); }
+    else if (ev.key === " ") { togglePlay(); ev.preventDefault(); }
+  });
+  $("tabs").addEventListener("click", ev => { const b = ev.target.closest("button"); if (b) showTab(b.dataset.tab); });
+  initMap();
+  initCharts();
+  setTurn(R.turns.length - 1);
+}
+
+function showTab(name) {
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
+  document.querySelectorAll(".panel").forEach(p => p.classList.toggle("on", p.id === "p-" + name));
+}
+function togglePlay() {
+  if (timer) { clearInterval(timer); timer = null; $("bplay").textContent = "Play"; $("bplay").classList.remove("on"); return; }
+  if (ti >= R.turns.length - 1) setTurn(0);
+  $("bplay").textContent = "Pause"; $("bplay").classList.add("on");
+  timer = setInterval(() => { if (ti >= R.turns.length - 1) togglePlay(); else setTurn(ti + 1); }, +$("speed").value);
+}
+$("speed").addEventListener("change", () => { if (timer) { togglePlay(); togglePlay(); } });
+
+function setTurn(i) {
+  ti = Math.max(0, Math.min(R.turns.length - 1, i));
+  $("slider").value = ti;
+  $("turnlabel").textContent = "Turn " + R.turns[ti].turn + " / " + R.turns[R.turns.length - 1].turn;
+  drawTurn();
+}
+
+// ------------------------------------------------------------------ map
+let view = {x: 0, y: 0, k: 1}, base = {w: 100, h: 100};
+function initMap() {
+  const svg = $("map");
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  R.static.systems.forEach(s => { x0 = Math.min(x0, s.x); y0 = Math.min(y0, s.y); x1 = Math.max(x1, s.x); y1 = Math.max(y1, s.y); });
+  const pad = 40;
+  base = {x: x0 - pad, y: y0 - pad, w: x1 - x0 + 2 * pad, h: y1 - y0 + 2 * pad};
+  svg.setAttribute("viewBox", base.x + " " + base.y + " " + base.w + " " + base.h);
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+  // static layers
+  const seen = new Set(); let lanes = "";
+  R.static.systems.forEach(s => (s.lanes || []).forEach(o => {
+    const key = Math.min(s.id, o) + "-" + Math.max(s.id, o);
+    if (seen.has(key) || !SYS[o]) return; seen.add(key);
+    lanes += '<line x1="' + s.x + '" y1="' + s.y + '" x2="' + SYS[o].x + '" y2="' + SYS[o].y + '" stroke="#3a3a3a" stroke-width="0.8"/>';
+  }));
+  $("llanes").innerHTML = lanes;
+  $("lsys").innerHTML = R.static.systems.map(s => '<circle cx="' + s.x + '" cy="' + s.y + '" r="' + (s.star === "noStar" ? 1.6 : 2.6) + '" fill="' + (s.star === "noStar" ? "#555" : "#cfcfcf") + '"/>').join("");
+  $("lhit").innerHTML = R.static.systems.map(s => '<circle data-sys="' + s.id + '" cx="' + s.x + '" cy="' + s.y + '" r="11" fill="transparent" style="cursor:pointer"/>').join("");
+  // pan / zoom
+  const g = $("view");
+  const apply = () => g.setAttribute("transform", "translate(" + view.x + " " + view.y + ") scale(" + view.k + ")");
+  const toData = ev => { const r = svg.getBoundingClientRect(); const s = Math.min(r.width / base.w, r.height / base.h); return {x: base.x + (ev.clientX - r.left - (r.width - base.w * s) / 2) / s, y: base.y + (ev.clientY - r.top - (r.height - base.h * s) / 2) / s, s: s}; };
+  svg.addEventListener("wheel", ev => {
+    ev.preventDefault();
+    const p = toData(ev); const f = ev.deltaY < 0 ? 1.2 : 1 / 1.2; const k = Math.max(0.6, Math.min(12, view.k * f));
+    view.x = p.x - (p.x - view.x) * (k / view.k); view.y = p.y - (p.y - view.y) * (k / view.k); view.k = k; apply();
+  }, {passive: false});
+  let drag = null, moved = false;
+  svg.addEventListener("pointerdown", ev => { drag = {x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y}; moved = false; });
+  window.addEventListener("pointermove", ev => {
+    if (!drag) return;
+    const r = svg.getBoundingClientRect(); const s = Math.min(r.width / base.w, r.height / base.h);
+    if (Math.abs(ev.clientX - drag.x) + Math.abs(ev.clientY - drag.y) > 3) { moved = true; svg.classList.add("drag"); }
+    view.x = drag.vx + (ev.clientX - drag.x) / s; view.y = drag.vy + (ev.clientY - drag.y) / s; apply();
+  });
+  window.addEventListener("pointerup", () => { drag = null; svg.classList.remove("drag"); });
+  svg.addEventListener("click", ev => {
+    if (moved) return;
+    const t = ev.target.closest("[data-sys]");
+    if (t) { sel = +t.dataset.sys; drawSelection(); showTab("selection"); drawTurn(); }
+  });
+  const tip = $("tip");
+  svg.addEventListener("mousemove", ev => {
+    const t = ev.target.closest("[data-sys]"), fl = t ? null : ev.target.closest("[data-field]");
+    if ((!t && !fl) || drag) { tip.style.display = "none"; return; }
+    tip.innerHTML = t ? systemTip(+t.dataset.sys) : fieldTip(+fl.dataset.field);
+    tip.style.display = "block";
+    placeTip(tip, ev);
+  });
+  svg.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+}
+function placeTip(tip, ev) {
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = ev.clientX + 14, y = ev.clientY + 14;
+  if (x + w > innerWidth - 8) x = ev.clientX - w - 14;
+  if (y + h > innerHeight - 8) y = ev.clientY - h - 14;
+  tip.style.left = Math.max(4, x) + "px"; tip.style.top = Math.max(4, y) + "px";
+}
+
+function turnIndex(T) {
+  if (T._idx) return T._idx;
+  const idx = {planets: {}, sysOwners: {}, sysNatives: {}, sysFleets: {}, sysCombat: {}, sysFields: {}, fleetFields: {}, fields: {}};
+  (T.fields || []).forEach(f => {
+    idx.fields[f.id] = f;
+    (f.systems || []).forEach(sid => { (idx.sysFields[sid] = idx.sysFields[sid] || []).push(f); });
+    (f.fleets || []).forEach(fid => { (idx.fleetFields[fid] = idx.fleetFields[fid] || []).push(f); });
+  });
+  T.planets.forEach(p => {
+    idx.planets[p.id] = p;
+    const st = PST[p.id]; if (!st) return;
+    if (p.owner >= 0) (idx.sysOwners[st.system] = idx.sysOwners[st.system] || new Set()).add(p.owner);
+    else if (p.species) idx.sysNatives[st.system] = true;
+  });
+  T.fleets.forEach(f => { if (f.system >= 0) (idx.sysFleets[f.system] = idx.sysFleets[f.system] || []).push(f); });
+  (T.combats || []).forEach(c => { idx.sysCombat[c.system] = c; });
+  T._idx = idx;
+  return idx;
+}
+
+function fleetMark(x, y, f, n, armed) {
+  const s = 3.2 + Math.sqrt(n) * 1.3;
+  const c = f.owner >= 0 ? col(f.owner) : NEUTRAL;
+  const style = armed ? 'fill="' + c + '" stroke="#111" stroke-width="0.8"' : 'fill="#111" stroke="' + c + '" stroke-width="1.2"';
+  if (f.owner < 0) return '<path d="M' + x + " " + (y - s) + "L" + (x + s) + " " + y + "L" + x + " " + (y + s) + "L" + (x - s) + " " + y + 'Z" ' + style + "/>";
+  return '<path d="M' + x + " " + (y - s) + "L" + (x + s * 0.9) + " " + (y + s * 0.75) + "L" + (x - s * 0.9) + " " + (y + s * 0.75) + 'Z" ' + style + "/>";
+}
+
+function drawTurn() {
+  const T = R.turns[ti], idx = turnIndex(T);
+  // supply
+  let h = "";
+  if ($("tsupply").checked) T.empires.forEach(e => (e.supply || []).forEach(sid => { const s = SYS[sid]; if (s) h += '<circle cx="' + s.x + '" cy="' + s.y + '" r="15" fill="' + col(e.id) + '" opacity="0.16"/>'; }));
+  $("lsupply").innerHTML = h;
+  // fields: neutral, translucent - they belong to nobody; the filled disc is the area in which the field acts
+  h = ""; let fn = "";
+  if ($("tfields").checked) (T.fields || []).forEach(f => {
+    const r = f.effect_radius || f.radius || 0;
+    h += '<circle data-field="' + f.id + '" cx="' + f.x + '" cy="' + f.y + '" r="' + r + '" fill="#cfcfcf" fill-opacity="0.07" stroke="#cfcfcf" stroke-opacity="0.5" stroke-width="0.8" stroke-dasharray="3 3"/>';
+    fn += '<text class="fieldname" x="' + f.x + '" y="' + (f.y - r + 9) + '" text-anchor="middle">' + esc(f.name) + "</text>";
+  });
+  $("lfields").innerHTML = h; $("lfieldnames").innerHTML = fn;
+  // owners
+  h = "";
+  Object.keys(SYS).forEach(sid => {
+    const s = SYS[sid]; let r = 5.5;
+    if (idx.sysNatives[sid]) { h += '<circle cx="' + s.x + '" cy="' + s.y + '" r="' + r + '" fill="none" stroke="' + NEUTRAL + '" stroke-width="1.2" stroke-dasharray="1.5 1.5"/>'; r += 2.4; }
+    if (idx.sysOwners[sid]) [...idx.sysOwners[sid]].sort((a, b) => a - b).forEach(o => { h += '<circle cx="' + s.x + '" cy="' + s.y + '" r="' + r + '" fill="none" stroke="' + col(o) + '" stroke-width="2"/>'; r += 2.6; });
+    if (+sid === sel) h += '<circle cx="' + s.x + '" cy="' + s.y + '" r="' + (r + 2.5) + '" fill="none" stroke="#efefef" stroke-width="0.8"/>';
+  });
+  $("lown").innerHTML = h;
+  // fleets
+  h = ""; let moves = "";
+  if ($("tfleets").checked) {
+    Object.keys(idx.sysFleets).forEach(sid => {
+      const s = SYS[sid]; if (!s) return;
+      const groups = {};
+      idx.sysFleets[sid].forEach(f => { const k = f.owner + (f.monster ? "m" : ""); const g = groups[k] = groups[k] || {f: f, n: 0, armed: false}; g.n += f.ships.length; g.armed = g.armed || f.ships.some(x => x[6]); });
+      const keys = Object.keys(groups).sort();
+      keys.forEach((k, i) => { const a = -Math.PI / 4 + i * (Math.PI * 2 / Math.max(keys.length, 4)); const g = groups[k]; h += fleetMark(s.x + Math.cos(a) * 12, s.y + Math.sin(a) * 12, g.f, g.n, g.armed); });
+    });
+    T.fleets.forEach(f => {
+      if (f.system >= 0) return;
+      const d = SYS[f.dest];
+      if (d) moves += '<line x1="' + f.x + '" y1="' + f.y + '" x2="' + d.x + '" y2="' + d.y + '" stroke="' + (f.owner >= 0 ? col(f.owner) : NEUTRAL) + '" stroke-width="0.6" stroke-dasharray="2 2" opacity="0.6"/>';
+      h += fleetMark(f.x, f.y, f, f.ships.length, f.ships.some(x => x[6]));
+    });
+  }
+  $("lfleets").innerHTML = h; $("lmoves").innerHTML = moves;
+  // combats (resolved between the previous turn and this one)
+  h = "";
+  Object.keys(idx.sysCombat).forEach(sid => { const s = SYS[sid]; if (!s) return; const r = 9;
+    h += '<g stroke="#dc3c3d" stroke-width="2.2" stroke-linecap="round"><line x1="' + (s.x - r) + '" y1="' + (s.y - r) + '" x2="' + (s.x + r) + '" y2="' + (s.y + r) + '"/><line x1="' + (s.x - r) + '" y1="' + (s.y + r) + '" x2="' + (s.x + r) + '" y2="' + (s.y - r) + '"/></g>'; });
+  $("lcombat").innerHTML = h;
+  $("lnames").innerHTML = $("tnames").checked ? R.static.systems.map(s => '<text class="sysname" x="' + s.x + '" y="' + (s.y + 22) + '" text-anchor="middle">' + esc(s.name) + "</text>").join("") : "";
+  drawOverview(); drawEvents(); drawAgent(); drawSelection(); markCharts();
+}
+
+function planetLine(pid, idx) {
+  const st = PST[pid], p = idx.planets[pid];
+  if (!p) return '<div class="row"><span class="sw" style="background:#333"></span>' + esc(st.name) + ' <span class="muted">' + esc(pkind(st)) + "</span></div>";
+  const who = p.owner >= 0 ? ename(p.owner) : "natives";
+  return '<div class="row"><span class="sw" style="background:' + (p.owner >= 0 ? col(p.owner) : NEUTRAL) + '"></span>' + esc(st.name) + ' <span class="muted">' + esc(who) + (p.species ? ", " + esc(p.species.replace("SP_", "")) + " pop " + f1(p.pop) : ", outpost") + "</span></div>";
+}
+function fleetLine(f) {
+  const n = f.ships.length, att = f.ships.reduce((a, s) => a + s[5], 0), hp = f.ships.reduce((a, s) => a + s[3], 0);
+  const who = f.owner >= 0 ? ename(f.owner) : (f.monster ? "monsters" : "unowned");
+  return '<div class="row"><span class="sw" style="background:' + (f.owner >= 0 ? col(f.owner) : NEUTRAL) + '"></span>' + esc(f.name) + ' <span class="muted">' + esc(who) + ", " + n + " ship" + (n > 1 ? "s" : "") + ", attack " + f1(att) + ", HP " + f1(hp) + "</span></div>";
+}
+function fieldEffect(f) { const ft = (R.static.field_types || {})[f.type] || {}; return ft.effect || ""; }
+function fieldTip(fid) {
+  const T = R.turns[ti], f = turnIndex(T).fields[fid];
+  if (!f) return "";
+  let h = "<b>" + esc(f.name) + "</b> <span class='muted'>field [" + f.id + "] " + esc(f.type) + "</span>";
+  h += '<div class="muted">acts within ' + f1(f.effect_radius) + " uu of its centre (size " + f1(f.radius) + (f.speed ? ", drifts " + f1(f.speed) + " uu/turn" : "") + ")</div>";
+  if (fieldEffect(f)) h += '<div style="white-space:normal;max-width:340px">' + esc(fieldEffect(f)) + "</div>";
+  if ((f.systems || []).length) h += '<div class="muted" style="white-space:normal">systems inside: ' + esc(f.systems.map(s => (SYS[s] || {}).name || s).join(", ")) + "</div>";
+  const fl = T.fleets.filter(x => (f.fleets || []).indexOf(x.id) >= 0);
+  fl.slice(0, 8).forEach(x => { h += fleetLine(x); });
+  if (fl.length > 8) h += '<div class="muted">... and ' + (fl.length - 8) + " more fleets</div>";
+  return h;
+}
+function systemTip(sid) {
+  const T = R.turns[ti], idx = turnIndex(T), s = SYS[sid];
+  let h = "<b>" + esc(s.name || "(unnamed)") + "</b> <span class='muted'>[" + sid + "] " + esc(s.star) + "</span>";
+  if (idx.sysCombat[sid]) h += '<div style="color:#eb6263">&#10005; combat here last turn</div>';
+  (idx.sysFields[sid] || []).forEach(f => { h += '<div class="muted">inside field: ' + esc(f.name) + " [" + f.id + "]</div>"; });
+  (SYSPL[sid] || []).forEach(pid => { h += planetLine(pid, idx); });
+  (idx.sysFleets[sid] || []).forEach(f => { h += fleetLine(f); });
+  return h;
+}
+
+// ------------------------------------------------------------------ panels
+function drawOverview() {
+  const T = R.turns[ti];
+  let h = "<h3>Empires at the start of turn " + T.turn + ' <span class="muted" style="text-transform:none;letter-spacing:0">(true state, no fog of war)</span></h3>';
+  h += "<table><tr><th>Empire</th><th>Planets</th><th>Pop</th><th>PP</th><th>RP</th><th>IP/turn</th><th>IP stock</th><th>Techs</th><th>Ships</th><th>Armed</th><th>Attack</th><th>Hull HP</th><th>Troops</th></tr>";
+  T.empires.forEach(e => {
+    const cls = e.eliminated ? ' class="dead"' : "";
+    h += "<tr><td><span class='chip'>" + sw(e.id) + "<span" + cls + ">" + esc(ename(e.id)) + "</span>" + (e.eliminated ? ' <span class="tag">eliminated</span>' : "") + (e.won ? ' <span class="tag">won</span>' : "") + "</span></td><td>" + e.planets + "</td><td>" + f1(e.pop) + "</td><td>" + f1(e.pp) + "</td><td>" + f1(e.rp) + "</td><td>" + f1(e.ip) + "</td><td>" + f1(e.ip_stockpile) + "</td><td>" + (e.techs == null ? "-" : e.techs) + "</td><td>" + e.ships + "</td><td>" + e.armed + "</td><td>" + f1(e.attack) + "</td><td>" + f1(e.hp) + "</td><td>" + f1(e.troops) + "</td></tr>";
+  });
+  h += "</table>";
+  h += "<h3>Policies and queues</h3>";
+  T.empires.forEach(e => {
+    h += "<details open><summary><span class='chip'>" + sw(e.id) + esc(ename(e.id)) + "</span></summary><div class='muted' style='padding:2px 0 6px 18px'>policies: " + esc((e.policies || []).join(", ") || "-")
+      + (e.diplomacy ? "<br>relations: " + esc(Object.keys(e.diplomacy).map(o => ename(+o) + ": " + e.diplomacy[o]).join(", ")) : "")
+      + "<br>researching: " + esc(e.research_detail ? (e.research_detail.slice(0, 8).map(q => q.tech + " " + Math.round(100 * q.progress) + "%" + (q.rp > 0 ? " (" + q.rp + " RP/turn)" : "")).join(", ") || "-") : ((e.research_queue || []).join(", ") || "-"))
+      + "<br>producing: " + esc(e.production_detail ? (e.production_detail.slice(0, 8).map(q => q.name + (q.quantity > 1 ? " x" + q.quantity : "") + (q.batch > 1 ? " (batch " + q.batch + ")" : "") + " " + Math.round(100 * q.progress) + "%" + (q.paused ? " paused" : "") + (q.pp > 0 ? " (" + q.pp + " PP/turn)" : "")).join(", ") || "-") : ((e.production_queue || []).join(", ") || "-"))
+      + "</div></details>";
+  });
+  $("p-overview").innerHTML = h;
+}
+
+const ICON = {combat: "✕", eliminated: "☠", won: "★", planet_captured: "⚑", planet_taken: "⚑", planet_lost: "−", colonised: "+", outpost: "+", ships_lost: "−", invasion: "↓", depopulated: "−", field: "◌"};
+const KEY = new Set(["combat", "eliminated", "won", "diplomacy", "planet_captured", "planet_taken", "planet_lost", "colonised", "outpost", "ships_lost", "invasion", "depopulated"]);
+function evLi(ev, turnIdx) {
+  const dots = (ev.empires || []).map(sw).join(" ");
+  const jump = turnIdx == null ? "" : '<a data-jump="' + turnIdx + '">T' + R.turns[turnIdx].turn + "</a>";
+  return '<li class="' + esc(ev.kind) + '"><span class="ic">' + (ICON[ev.kind] || "·") + "</span>" + jump + dots + " " + esc(ev.text) + "</li>";
+}
+function drawEvents() {
+  const T = R.turns[ti];
+  let h = "<h3>What happened before turn " + T.turn + "</h3>";
+  h += T.events.length ? '<ul class="ev">' + T.events.map(e => evLi(e)).join("") + "</ul>" : '<span class="muted">Nothing notable.</span>';
+  (T.combats || []).forEach(c => {
+    h += "<h3>Combat at " + esc(c.system_name) + " [" + c.system + "] - " + (c.bouts_with_fire != null ? "shots fired in " + c.bouts_with_fire + " of " + c.bouts + " bouts" : c.bouts + " bouts") + "</h3><table><tr><th>Object</th><th class='l'>Owner</th><th>Shots</th><th>Dealt</th><th>Taken</th><th>HP after</th><th class='l'>Result</th></tr>";
+    c.objects.forEach(o => { h += "<tr><td>" + esc(o.name) + ' <span class="muted">' + esc(o.kind === "ship" ? o.design : "planet") + "</span></td><td class='l'><span class='chip'>" + sw(o.owner) + esc(o.owner >= 0 ? ename(o.owner) : "monsters/natives") + "</span></td><td>" + o.shots + "</td><td>" + f1(o.damage_dealt) + "</td><td>" + f1(o.damage_taken) + "</td><td>" + f1(Math.max(0, o.hp_after)) + " / " + f1(o.max_hp) + "</td><td class='l'>" + (o.destroyed ? '<span class="fail">&#10005; destroyed</span>' : "survived") + "</td></tr>"; });
+    h += "</table>";
+  });
+  h += '<h3>Key events of the whole game <span class="muted" style="text-transform:none;letter-spacing:0">(click a turn to jump)</span></h3><ul class="ev" id="allev">';
+  let n = 0;
+  R.turns.forEach((t, i) => t.events.forEach(e => { if (KEY.has(e.kind)) { h += evLi(e, i); n++; } }));
+  h += "</ul>" + (n ? "" : '<span class="muted">None yet.</span>');
+  const p = $("p-events"); const st = p.scrollTop; p.innerHTML = h; p.scrollTop = st;
+}
+$("p-events").addEventListener("click", ev => { const a = ev.target.closest("[data-jump]"); if (a) setTurn(+a.dataset.jump); });
+
+function pkind(st) { return st.size === st.type ? st.type : st.size + " " + st.type; }
+function msgText(m) {
+  const who = id => id == null ? "?" : ename(id);
+  if (m.kind === "chat") return "chat from " + (m.from_name || who(m.from_empire)) + ": " + m.text;
+  if (m.kind === "chat_sent") return "agent wrote to " + (m.to || "?") + ": " + m.text;
+  if (m.kind === "diplomatic_message") return who(m.from_empire) + " -> " + who(m.to_empire) + ": " + m.type;
+  if (m.kind === "diplomatic_message_sent") return "agent sent " + m.type + " to " + who(m.to_empire);
+  if (m.kind === "diplomatic_status") return "status between " + who(m.empire1) + " and " + who(m.empire2) + " is now " + String(m.status).split(".").pop();
+  return JSON.stringify(m);
+}
+function orderText(o) {
+  if (typeof o === "string") return esc(o);
+  const ids = (o.ids || [o.id]).join(",");
+  let note = "";
+  if (o.cancelled_by != null) note = ' <span class="fail">[cancelled by order ' + o.cancelled_by + "]</span>";
+  else if (o.superseded_by != null) note = ' <span class="muted">[replaced by order ' + o.superseded_by + " - only that one counts]</span>";
+  return '<span class="muted">[' + ids + "]</span> " + esc(o.text) + note;
+}
+function drawAgent() {
+  const T = R.turns[ti]; let h = "";
+  const players = Object.keys(R.agents || {});
+  if (!players.length) h = '<span class="muted">No agent logs in this game.</span>';
+  players.forEach(pl => {
+    const ag = R.agents[pl], at = ag.turns[String(T.turn)] || {};
+    h += "<h3><span class='chip'>" + sw(ag.empire_id) + esc(pl) + " (" + esc(ename(ag.empire_id)) + ")</span> - turn " + T.turn + (at.seconds != null ? ' <span class="muted" style="text-transform:none;letter-spacing:0">' + at.seconds + " s spent</span>" : "") + "</h3>";
+    (at.restarts || []).forEach(r => { h += '<div class="cmd warnline">&#8635; game process restarted (resumed from autosave)' + (r.after ? " after " + r.after + " of this turn's " + (at.trace || []).length + " commands - orders issued before it, if any, were lost" : "") + "</div>"; });
+    if (at.auto && at.auto.length) h += "<b>Automatic actions</b> <span class='muted'>(issued by the agent's interface at the start of the turn, not typed)</span>" + '<div class="cmd">' + at.auto.map(a => (a.ok === false ? '<span class="fail">[REFUSED] </span>' : "") + esc(a.text) + (a.order != null ? ' <span class="muted">-> order [' + a.order + "]</span>" : "") + (a.error ? '\n   <span class="muted">' + esc(a.error) + "</span>" : "")).join("\n") + "</div><br>";
+    h += "<b>Order commands issued</b> <span class='muted'>(as typed, in order)</span>";
+    if (at.crash) h += '<div class="cmd"><span class="fail">THE GAME CLIENT CRASHED on: fo ' + esc(at.crash) + " - the orders of this turn were lost</span></div>";
+    h += (at.commands && at.commands.length) ? '<div class="cmd">' + at.commands.map(c => (c.partial ? '<span class="fail">[PARTLY REFUSED] </span>' : (c.ok ? "" : '<span class="fail">[REFUSED] </span>')) + (c.lost ? '<span class="warnline">[LOST - game restarted before the turn ended] </span>' : "") + (c.noop ? '<span class="muted">[nothing changed] </span>' : "") + "fo " + esc(c.cmd) + (c.partial ? '\n   <span class="muted">' + esc(c.error || "") + "\n   still issued: " + esc(c.desc || "") + "</span>" : (c.ok ? (c.desc ? '\n   <span class="muted">' + esc(c.desc) + "</span>" : "") : '\n   <span class="muted">' + esc(c.error || c.desc || "") + "</span>")) + (c.replies || []).map(r => '\n   <span class="reply">&lt; ' + esc(r) + "</span>").join("")).join("\n") + "</div>" : '<div class="muted">none</div>';
+    if (at.remarks && at.remarks.length) h += "<br><b>Notes and standing decisions (the agent's own words)</b>" + '<div class="cmd">' + at.remarks.map(c => "fo " + esc(c.cmd)).join("\n") + "</div>";
+    if (at.messages && at.messages.length) h += "<br><b>Messages</b><div class='cmd'>" + at.messages.map(m => esc(msgText(m))).join("\n") + "</div>";
+    h += "<br><b>Orders sent to the server at end of turn</b>";
+    h += (at.orders && at.orders.length) ? '<div class="cmd">' + at.orders.map(orderText).join("\n") + "</div>" : '<div class="muted">none' + (at.orders ? "" : " (turn not finished or not recorded)") + "</div>";
+    if (at.failed && at.failed.length) h += "<details" + (at.failed.length <= 8 ? " open" : "") + "><summary><b>Other commands answered with an error</b> (" + at.failed.length + " of " + (at.n_commands || 0) + " commands this turn)</summary>" + '<div class="cmd">' + at.failed.map(c => "fo " + esc(c.cmd) + '\n   <span class="muted">' + esc(c.error) + "</span>").join("\n") + "</div></details>";
+    else if (at.n_commands) h += '<div class="muted">' + at.n_commands + " commands this turn, no other command failed</div>";
+    h += "<details><summary><b>What the agent was told</b> (" + ((at.events || []).length) + " situation reports)</summary>";
+    h += (at.events && at.events.length) ? '<ul class="ev">' + at.events.map(t => '<li><span class="ic">·</span>' + esc(t) + "</li>").join("") + "</ul>" : '<div class="muted">none</div>';
+    h += "</details>";
+    if (at.trace && at.trace.length) h += "<details><summary><b>Everything the agent ran this turn, in order</b> (" + at.trace.length + " commands; outputs: players/&lt;player&gt;/commands.jsonl)</summary>" + '<div class="cmd">' + at.trace.map(c => (c[1] ? '<span class="fail">x </span>' : "  ") + "fo " + esc(c[0])).join("\n") + "</div></details>";
+  });
+  $("p-agent").innerHTML = h;
+}
+
+function drawSelection() {
+  if (sel == null || !SYS[sel]) return;
+  const T = R.turns[ti], idx = turnIndex(T), s = SYS[sel];
+  let h = "<h3>" + esc(s.name || "(unnamed)") + " [" + sel + "] - " + esc(s.star) + " star - turn " + T.turn + "</h3>";
+  h += '<div class="muted">Starlanes to: ' + (s.lanes || []).map(o => esc((SYS[o] || {}).name || o) + " [" + o + "]").join(", ") + "</div>";
+  (idx.sysFields[sel] || []).forEach(f => { h += '<div class="muted" style="white-space:normal">Inside field ' + esc(f.name) + " [" + f.id + "]" + (fieldEffect(f) ? ": " + esc(fieldEffect(f)) : "") + "</div>"; });
+  h += "<h3>Planets</h3><table><tr><th>Planet</th><th class='l'>Owner</th><th class='l'>Species</th><th>Pop</th><th>Ind</th><th>Res</th><th>Inf</th><th>Stab</th><th>Def</th><th>Shield</th><th>Troops</th></tr>";
+  (SYSPL[sel] || []).forEach(pid => {
+    const st = PST[pid], p = idx.planets[pid];
+    if (!p) { h += "<tr><td>" + esc(st.name) + " [" + pid + '] <span class="muted">' + esc(pkind(st)) + '</span></td><td class="l muted" colspan="10">unowned' + ((st.specials || []).length ? " - specials: " + esc(st.specials.join(", ")) : "") + '</td></tr>'; return; }
+    h += "<tr><td>" + esc(st.name) + " [" + pid + '] <span class="muted">' + esc(pkind(st)) + "</span></td><td class='l'><span class='chip'>" + sw(p.owner) + esc(p.owner >= 0 ? ename(p.owner) : "natives") + "</span></td><td class='l'>" + esc((p.species || "(outpost)").replace("SP_", "")) + "</td><td>" + f1(p.pop) + "</td><td>" + f1(p.industry) + "</td><td>" + f1(p.research) + "</td><td>" + f1(p.influence) + "</td><td>" + f1(p.happiness) + "</td><td>" + f1(p.defense) + "</td><td>" + f1(p.shield) + "</td><td>" + f1(p.troops) + "</td></tr>";
+    if ((p.buildings || []).length || p.focus) h += '<tr><td colspan="11" class="l muted wrap" style="padding-left:18px">' + (p.focus ? "focus: " + esc(p.focus.replace("FOCUS_", "").toLowerCase()) + ". " : "") + ((p.buildings || []).length ? "buildings: " + esc(p.buildings.join(", ")) : "") + "</td></tr>";
+  });
+  h += "</table><h3>Fleets here</h3>";
+  const fl = idx.sysFleets[sel] || [];
+  if (!fl.length) h += '<span class="muted">none</span>';
+  else {
+    h += "<table><tr><th>Ship</th><th class='l'>Owner</th><th class='l'>Fleet</th><th class='l'>Design</th><th>HP</th><th>Attack/bout</th><th>Troops</th><th>Fuel</th><th class='l'>Stance, speed</th></tr>";
+    fl.forEach(f => f.ships.forEach(x => { h += "<tr><td>" + esc(x[1]) + " [" + x[0] + "]</td><td class='l'><span class='chip'>" + sw(f.owner) + esc(f.owner >= 0 ? ename(f.owner) : (f.monster ? "monsters" : "unowned")) + "</span></td><td class='l'>" + esc(f.name) + " [" + f.id + "]</td><td class='l'>" + esc(x[2]) + "</td><td>" + f1(x[3]) + " / " + f1(x[4]) + "</td><td>" + f1(x[5]) + (x[10] ? " +" + f1(x[10]) + " ftr" : "") + "</td><td>" + f1(x[7]) + "</td><td>" + (x[9] != null ? f1(x[9]) : "") + "</td><td class='l muted'>" + esc((f.stance || "") + (f.speed != null ? ", " + f1(f.speed) : "") + (f.dest >= 0 && f.dest !== f.system ? ", to " + ((SYS[f.dest] || {}).name || f.dest) : "") + (idx.fleetFields[f.id] ? ", inside " + idx.fleetFields[f.id].map(x => x.name).join(" + ") : "")) + "</td></tr>"; }));
+    h += "</table>";
+  }
+  $("p-selection").innerHTML = h;
+}
+
+// ------------------------------------------------------------------ charts
+const METRICS = [["pp", "Industry (PP per turn)"], ["rp", "Research (RP per turn)"], ["planets", "Planets owned"], ["pop", "Population"], ["techs", "Techs researched"], ["ships", "Ships"], ["attack", "Fleet attack (weapon damage per bout)"], ["hp", "Fleet hull HP"], ["ip", "Influence income (IP per turn)"], ["ip_stockpile", "Influence stockpile"]];
+const CW = 320, CH = 130, ML = 38, MR = 10, MT = 8, MB = 18;
+const INT_METRICS = new Set(["planets", "techs", "ships"]);   // counts: the axis ticks must be whole numbers
+function niceMaxInt(v) { let m = Math.ceil(niceMax(v)); if (m < 2) m = 2; return m % 2 ? m + 1 : m; }   // even, so that the middle tick is whole too
+function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); const m = v / p; return (m <= 1 ? 1 : m <= 1.5 ? 1.5 : m <= 2 ? 2 : m <= 3 ? 3 : m <= 4 ? 4 : m <= 5 ? 5 : m <= 7.5 ? 7.5 : 10) * p; }
+function initCharts() {
+  const n = R.turns.length, t0 = R.turns[0].turn, t1 = R.turns[n - 1].turn;
+  const X = i => ML + (n > 1 ? i / (n - 1) : 0.5) * (CW - ML - MR);
+  let h = '<div class="muted" style="margin-bottom:8px">One line per empire (colours as in the legend above). Hover for values, click to jump to that turn. The vertical line marks the current turn.</div><div class="charts">';
+  METRICS.forEach(([key, title]) => {
+    let lo = 0, hi = 0;
+    const series = R.empires.map(e => R.turns.map(t => { const r = t.empires.find(x => x.id === e.id); const v = r && r[key] != null ? r[key] : null; if (v != null) { hi = Math.max(hi, v); lo = Math.min(lo, v); } return v; }));
+    const whole = INT_METRICS.has(key);
+    hi = whole ? niceMaxInt(hi) : niceMax(hi); lo = lo < 0 ? -(whole ? niceMaxInt(-lo) : niceMax(-lo)) : 0;
+    const Y = v => MT + (1 - (v - lo) / (hi - lo)) * (CH - MT - MB);
+    let s = '<div class="chart"><h4>' + esc(title) + '</h4><svg viewBox="0 0 ' + CW + " " + CH + '" data-metric="' + key + '">';
+    [lo, (lo + hi) / 2, hi].forEach(v => { s += '<line x1="' + ML + '" x2="' + (CW - MR) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="#2e2e2e" stroke-width="1"/><text x="' + (ML - 5) + '" y="' + (Y(v) + 3) + '" text-anchor="end">' + f1(v) + "</text>"; });
+    s += '<text x="' + ML + '" y="' + (CH - 4) + '">turn ' + t0 + '</text><text x="' + (CW - MR) + '" y="' + (CH - 4) + '" text-anchor="end">' + t1 + "</text>";
+    series.forEach((vals, k) => {
+      let d = "", pen = false;
+      vals.forEach((v, i) => { if (v == null) { pen = false; return; } d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(v).toFixed(1); pen = true; });
+      s += '<path d="' + d + '" fill="none" stroke="' + R.empires[k].colour + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    });
+    s += '<line class="cur" y1="' + MT + '" y2="' + (CH - MB) + '" stroke="#efefef" stroke-width="1" opacity="0.55"/><line class="hov" y1="' + MT + '" y2="' + (CH - MB) + '" stroke="#9c9c9c" stroke-width="1" stroke-dasharray="2 2" style="display:none"/></svg></div>';
+    h += s;
+  });
+  h += "</div>";
+  const p = $("p-charts"); p.innerHTML = h;
+  const ctip = $("ctip");
+  const idxAt = (svg, ev) => { const r = svg.getBoundingClientRect(); const x = (ev.clientX - r.left) / r.width * CW; return Math.max(0, Math.min(n - 1, Math.round((x - ML) / (CW - ML - MR) * (n - 1)))); };
+  p.addEventListener("mousemove", ev => {
+    const svg = ev.target.closest("svg[data-metric]");
+    p.querySelectorAll("line.hov").forEach(l => { l.style.display = "none"; });
+    if (!svg) { ctip.style.display = "none"; return; }
+    const i = idxAt(svg, ev), key = svg.dataset.metric, T = R.turns[i];
+    p.querySelectorAll("line.hov").forEach(l => { l.setAttribute("x1", X(i)); l.setAttribute("x2", X(i)); l.style.display = ""; });
+    const rows = T.empires.map(e => [e.id, e[key]]).sort((a, b) => (b[1] || 0) - (a[1] || 0));
+    ctip.innerHTML = "<b>Turn " + T.turn + "</b>" + rows.map(r => '<div class="row">' + sw(r[0]) + esc(ename(r[0])) + '<span class="v">' + f1(r[1]) + "</span></div>").join("");
+    ctip.style.display = "block"; placeTip(ctip, ev);
+  });
+  p.addEventListener("mouseleave", () => { ctip.style.display = "none"; p.querySelectorAll("line.hov").forEach(l => { l.style.display = "none"; }); });
+  p.addEventListener("click", ev => { const svg = ev.target.closest("svg[data-metric]"); if (svg) setTurn(idxAt(svg, ev)); });
+  initCharts.X = X;
+}
+function markCharts() {
+  const x = initCharts.X ? initCharts.X(ti) : 0;
+  document.querySelectorAll("#p-charts line.cur").forEach(l => { l.setAttribute("x1", x); l.setAttribute("x2", x); });
+}
+
+load().then(d => { R = d; init(); }).catch(e => { const el = $("err"); el.style.display = "block"; el.textContent = "Could not load the replay data: " + e; console.error(e); });
+</script>
+</body>
+</html>

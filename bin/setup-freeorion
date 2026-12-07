@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Downloads FreeOrion v0.5.1.2, applies the FOAI patch and builds the headless server and AI client.
+# Result: src/freeorion (patched sources) and build/ (freeoriond, freeorionca) next to bin/.
+# Needs on Debian/Ubuntu:
+#   apt-get install -y git cmake g++ python3-dev zlib1g-dev libboost-python-dev libboost-serialization-dev \
+#     libboost-filesystem-dev libboost-thread-dev libboost-date-time-dev libboost-iostreams-dev \
+#     libboost-locale-dev libboost-log-dev libboost-regex-dev libboost-system-dev libboost-random-dev \
+#     libboost-chrono-dev libboost-program-options-dev
+set -euo pipefail
+HOME_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="$HOME_DIR/src/freeorion"
+BUILD="$HOME_DIR/build"
+BASE=1d4211edeab19cf5f5096cda7c9f54e7b3b3dbf7   # tag v0.5.1.2
+PATCH="$HOME_DIR/patches/freeorion-v0.5.1.2-foai.patch"
+JOBS="${JOBS:-$(nproc)}"
+
+if [ ! -d "$SRC/.git" ]; then
+    mkdir -p "$HOME_DIR/src"
+    git clone --filter=blob:none --no-checkout https://github.com/freeorion/freeorion.git "$SRC"
+    git -C "$SRC" checkout -q "$BASE"
+fi
+if git -C "$SRC" log --format=%s | grep -q "^FOAI:"; then
+    echo "patch already applied in $SRC"
+else
+    git -C "$SRC" checkout -q -b foai "$BASE" 2>/dev/null || git -C "$SRC" checkout -q foai
+    git -C "$SRC" -c user.name=foai -c user.email=foai@localhost am -q "$PATCH"
+fi
+mkdir -p "$BUILD"
+cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_CLIENT_GG=OFF -DBUILD_TESTING=OFF
+cmake --build "$BUILD" --target freeoriond freeorionca -j "$JOBS"
+echo "done: $BUILD/freeoriond and $BUILD/freeorionca. Next: bin/fo-game new --name demo"

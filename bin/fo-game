@@ -1,0 +1,592 @@
+#!/usr/bin/python3.12
+"""fo-game - start, stop and inspect headless FreeOrion games driven through the FOAI bridge.
+
+  fo-game new [options]     start a new game (see `fo-game new --help`)
+  fo-game status [NAME]     show whether the game is running and at which turn
+  fo-game list              list games
+  fo-game stop [NAME]       stop the game server (state is kept in autosaves)
+  fo-game resume [NAME]     restart a stopped game from its latest autosave
+  fo-game use NAME          make NAME the default ("current") game for `fo`
+  fo-game logs [NAME]       show where the logs of the game are
+"""
+import argparse
+import glob
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+FOAI_HOME = os.environ.get("FOAI_HOME", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+GAMES_DIR = os.path.join(FOAI_HOME, "games")
+BUILD_DIR = os.path.join(FOAI_HOME, "build")
+RESOURCE_DIR = os.path.join(FOAI_HOME, "src", "freeorion", "default")
+BRIDGE_DIR = os.path.join(FOAI_HOME, "bridge")
+SERVER_EXE = os.path.join(BUILD_DIR, "freeoriond")
+
+AGGRESSIONS = ["beginner", "turtle", "cautious", "typical", "aggressive", "maniacal"]
+SHAPES = ["spiral2", "spiral3", "spiral4", "cluster", "elliptical", "disc", "box", "irregular", "ring", "random"]
+FREQ = ["none", "low", "medium", "high", "random"]
+MONSTER_FREQ = ["none", "extremelyLow", "veryLow", "low", "medium", "high", "veryHigh", "extremelyHigh", "random"]
+# values the server option parser expects
+ENUM = {
+    "aggression": {
+        "beginner": "BEGINNER",
+        "turtle": "TURTLE",
+        "cautious": "CAUTIOUS",
+        "typical": "TYPICAL",
+        "aggressive": "AGGRESSIVE",
+        "maniacal": "MANIACAL",
+    },
+    "shape": {
+        "spiral2": "SPIRAL_2",
+        "spiral3": "SPIRAL_3",
+        "spiral4": "SPIRAL_4",
+        "cluster": "CLUSTER",
+        "elliptical": "ELLIPTICAL",
+        "disc": "DISC",
+        "box": "BOX",
+        "irregular": "IRREGULAR",
+        "ring": "RING",
+        "random": "RANDOM",
+    },
+    "freq": {"none": "GALAXY_SETUP_NONE", "low": "GALAXY_SETUP_LOW", "medium": "GALAXY_SETUP_MEDIUM", "high": "GALAXY_SETUP_HIGH", "random": "GALAXY_SETUP_RANDOM"},
+    "monster": {
+        "none": "MONSTER_SETUP_NONE",
+        "extremelyLow": "MONSTER_SETUP_EXTREMELY_LOW",
+        "veryLow": "MONSTER_SETUP_VERY_LOW",
+        "low": "MONSTER_SETUP_LOW",
+        "medium": "MONSTER_SETUP_MEDIUM",
+        "high": "MONSTER_SETUP_HIGH",
+        "veryHigh": "MONSTER_SETUP_VERY_HIGH",
+        "extremelyHigh": "MONSTER_SETUP_EXTREMELY_HIGH",
+        "random": "MONSTER_SETUP_RANDOM",
+    },
+}
+
+
+def game_dir(name):
+    return os.path.realpath(os.path.join(GAMES_DIR, name or "current"))
+
+
+def read_meta(gdir):
+    try:
+        with open(os.path.join(gdir, "game.json")) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def server_pid(gdir):
+    try:
+        with open(os.path.join(gdir, "server.pid")) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            if b"freeoriond" not in f.read():
+                return None
+        return pid
+    except Exception:
+        return None
+
+
+def free_port_pair():
+    for base in range(12400, 13400, 2):
+        ok = True
+        for port, kind in ((base, socket.SOCK_STREAM), (base + 1, socket.SOCK_DGRAM)):
+            s = socket.socket(socket.AF_INET, kind)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                ok = False
+            finally:
+                s.close()
+        if ok and not port_reserved(base):
+            return base
+    raise SystemExit("no free port found")
+
+
+def port_reserved(base):
+    for meta_path in glob.glob(os.path.join(GAMES_DIR, "*", "game.json")):
+        try:
+            with open(meta_path) as f:
+                meta = json.load(f)
+            if meta.get("port") == base and server_pid(os.path.dirname(meta_path)):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def rotate_engine_logs(gdir):
+    """The engine truncates its logs at every start: keep those of earlier runs (autopilot phase, before a
+    stop/resume) in engine-logs/run_NN/."""
+    olds = []
+    p = os.path.join(gdir, "freeoriond.log")
+    if os.path.exists(p) and os.path.getsize(p) > 0:
+        olds.append((p, "freeoriond.log"))
+    adir = os.path.join(gdir, "ai-logs")
+    if os.path.isdir(adir):
+        for fn in sorted(os.listdir(adir)):
+            fp = os.path.join(adir, fn)
+            if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                olds.append((fp, os.path.join("ai-logs", fn)))
+    if not olds:
+        return
+    base = os.path.join(gdir, "engine-logs")
+    n = 1
+    while os.path.exists(os.path.join(base, "run_%02d" % n)):
+        n += 1
+    dest = os.path.join(base, "run_%02d" % n)
+    os.makedirs(os.path.join(dest, "ai-logs"), exist_ok=True)
+    for src, rel in olds:
+        try:
+            os.replace(src, os.path.join(dest, rel))
+        except OSError:
+            pass
+
+
+def playable_species():
+    """Keys of the species a player empire can start with (playable=True in the species scripts)."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(RESOURCE_DIR, "scripting", "species", "SP_*.focs.py"))):
+        with open(path) as f:
+            if "playable=True" in f.read():
+                out.append(os.path.basename(path).split(".")[0])
+    return out
+
+
+def pick_species(seed, n_players, agent_species=None):
+    """A different species for every empire slot, chosen from the game seed.
+    (The server's own random choice runs before its random generator is seeded, so without this
+    every game gets the same species in the same slots: Abaddoni, Sly, Sly, Human.)"""
+    import random
+
+    pool = playable_species()
+    rng = random.Random("species:" + str(seed))
+    rng.shuffle(pool)
+    chosen = {}
+    if agent_species:
+        chosen["1"] = agent_species
+        pool = [x for x in pool if x != agent_species]
+    for slot in range(1, n_players + 1):
+        if str(slot) not in chosen and pool:
+            chosen[str(slot)] = pool.pop()
+    return chosen
+
+
+def launch(gdir, meta, load_file=None, agents=None):
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = BUILD_DIR + ":" + env.get("LD_LIBRARY_PATH", "")
+    env["XDG_DATA_HOME"] = os.path.join(gdir, "xdg", "data")
+    env["XDG_CONFIG_HOME"] = os.path.join(gdir, "xdg", "config")
+    env["FOAI_RUN_DIR"] = gdir
+    env["FOAI_BRIDGE_DIR"] = BRIDGE_DIR
+    env["FOAI_AGENT_PLAYERS"] = ",".join(meta["agents"] if agents is None else agents)
+    for slot, species in (meta.get("species") or {}).items():
+        env["FOAI_SPECIES_" + str(slot)] = species
+    for slot, name in (meta.get("empire_names") or {}).items():
+        env["FOAI_EMPIRE_NAME_" + str(slot)] = name
+    os.makedirs(env["XDG_DATA_HOME"], exist_ok=True)
+    os.makedirs(env["XDG_CONFIG_HOME"], exist_ok=True)
+    port = meta["port"]
+    args = [
+        SERVER_EXE,
+        "--hostless",
+        "--resource.path", RESOURCE_DIR,
+        "--network.message.port", str(port),
+        "--network.discovery.port", str(port + 1),
+        "--network.server.conn-human-empire-players.min", "0",
+        "--network.server.unconn-human-empire-players.max", "0",
+        "--network.server.human.min", "0",
+        "--save.auto.hostless.enabled", "1",
+        "--save.auto.interval", "0",  # (seconds) timed autosaves off; the server autosaves at every turn start
+        "--setup.game.uid", meta["name"],
+        "--ai-log-dir", os.path.join(gdir, "ai-logs"),
+        "--log-file", os.path.join(gdir, "freeoriond.log"),
+    ]
+    rotate_engine_logs(gdir)
+    os.makedirs(os.path.join(gdir, "ai-logs"), exist_ok=True)
+    if load_file:
+        args += ["--load", load_file]
+    else:
+        args += [
+            "--quickstart",
+            "--setup.seed", str(meta["seed"]),
+            "--setup.star.count", str(meta["stars"]),
+            "--setup.ai.player.count", str(meta["players"]),
+            "--setup.ai.aggression", ENUM["aggression"][meta["aggression"]],
+            "--setup.galaxy.shape", ENUM["shape"][meta["shape"]],
+            "--setup.galaxy.age", ENUM["freq"][meta["age"]],
+            "--setup.planet.density", ENUM["freq"][meta["planets"]],
+            "--setup.starlane.frequency", ENUM["freq"][meta["starlanes"]],
+            "--setup.specials.frequency", ENUM["freq"][meta["specials"]],
+            "--setup.native.frequency", ENUM["freq"][meta["natives"]],
+            "--setup.monster.frequency", ENUM["monster"][meta["monsters"]],
+        ]
+    out = open(os.path.join(gdir, "server.out"), "a")
+    out.write("\n==== %s launching: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(args)))
+    out.flush()
+    proc = subprocess.Popen(
+        args, cwd=gdir, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True
+    )
+    with open(os.path.join(gdir, "server.pid"), "w") as f:
+        f.write(str(proc.pid))
+    return proc
+
+
+def wait_ready(gdir, meta, proc, timeout=240):
+    t0 = time.time()
+    agent = meta["agents"][0]
+    status_path = os.path.join(gdir, "players", agent, "status.json")
+    start_mtime = time.time() - 1
+    while time.time() - t0 < timeout:
+        if proc.poll() is not None:
+            print("ERROR: the game server exited during start-up (code %s). See %s" % (proc.returncode, os.path.join(gdir, "server.out")))
+            return False
+        try:
+            if os.path.getmtime(status_path) >= start_mtime:
+                with open(status_path) as f:
+                    st = json.load(f)
+                if st.get("turn_ready") and os.path.exists(os.path.join(gdir, agent + ".sock")):
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    print("ERROR: the game did not become ready within %d s. See logs in %s" % (timeout, gdir))
+    return False
+
+
+def cmd_new(argv):
+    ap = argparse.ArgumentParser(prog="fo-game new", description="Start a new headless FreeOrion game.")
+    ap.add_argument("--name", help="game name (default: g<timestamp>)")
+    ap.add_argument("--stars", type=int, default=60, help="number of star systems (default 60)")
+    ap.add_argument("--opponents", type=int, default=3, help="number of stock-AI opponent empires (default 3)")
+    ap.add_argument("--aggression", choices=AGGRESSIONS, default="typical", help="maximum aggression of the stock AIs")
+    ap.add_argument("--seed", default=None, help="galaxy seed (default: random)")
+    ap.add_argument("--shape", choices=SHAPES, default="disc")
+    ap.add_argument("--age", choices=FREQ[1:], default="medium", help="galaxy age")
+    ap.add_argument("--planets", choices=FREQ[1:], default="medium", help="planet density")
+    ap.add_argument("--starlanes", choices=FREQ[1:], default="medium", help="starlane frequency")
+    ap.add_argument("--specials", choices=FREQ, default="medium")
+    ap.add_argument("--natives", choices=FREQ, default="medium")
+    ap.add_argument("--monsters", choices=MONSTER_FREQ, default="low")
+    ap.add_argument("--species", default=None, help="species of the agent's empire, e.g. SP_HUMAN (default: random; every empire gets a different species chosen from the seed)")
+    ap.add_argument("--empire-name", default=None, help="name of the agent's empire")
+    ap.add_argument("--agents", type=int, default=1, help="number of agent-controlled empires (players AI_1..AI_n)")
+    ap.add_argument(
+        "--autopilot",
+        type=int,
+        default=0,
+        metavar="TURN",
+        help="let the stock AI play the agent's empire until turn TURN, then hand control to the agent "
+        "(a quick way to get a developed mid-game position)",
+    )
+    ap.add_argument("--no-current", action="store_true", help="do not make the new game the default game of `fo` (address it with `fo --game NAME`)")
+    a = ap.parse_args(argv)
+    name = a.name or time.strftime("g%m%d-%H%M%S")
+    gdir = os.path.join(GAMES_DIR, name)
+    if os.path.exists(gdir):
+        raise SystemExit("game %r already exists (%s)" % (name, gdir))
+    if not os.path.exists(SERVER_EXE):
+        raise SystemExit("server binary %s not found (build not finished?)" % SERVER_EXE)
+    os.makedirs(gdir)
+    seed = a.seed or ("s%d" % (int(time.time() * 1000) % 100000000))
+    species = pick_species(seed, a.opponents + a.agents, a.species)
+    meta = {
+        "name": name,
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "seed": seed,
+        "stars": a.stars,
+        "players": a.opponents + a.agents,
+        "opponents": a.opponents,
+        "agents": ["AI_%d" % i for i in range(1, a.agents + 1)],
+        "aggression": a.aggression,
+        "shape": a.shape,
+        "age": a.age,
+        "planets": a.planets,
+        "starlanes": a.starlanes,
+        "specials": a.specials,
+        "natives": a.natives,
+        "monsters": a.monsters,
+        "species": species,
+        "empire_names": {"1": a.empire_name} if a.empire_name else {},
+        "port": free_port_pair(),
+    }
+    with open(os.path.join(gdir, "game.json"), "w") as f:
+        json.dump(meta, f, indent=1)
+    if not a.no_current:
+        set_current(name)
+    print("Starting game %r (seed %s, %d systems, %d opponents) ..." % (name, seed, a.stars, a.opponents))
+    if a.autopilot and a.autopilot > 1:
+        meta["autopilot_until"] = a.autopilot
+        with open(os.path.join(gdir, "game.json"), "w") as f:
+            json.dump(meta, f, indent=1)
+        save = run_autopilot(gdir, meta, a.autopilot)
+        if not save:
+            return 1
+        proc = launch(gdir, meta, load_file=save)
+    else:
+        proc = launch(gdir, meta)
+    if wait_ready(gdir, meta, proc):
+        if a.no_current:
+            print("Game %r is ready. Play with:  fo --game %s status   (or set FOAI_GAME=%s; see `fo help`)" % (name, name, name))
+        else:
+            print("Game %r is ready. It is now the DEFAULT game of `fo` (other games: `fo --game NAME ...`)." % name)
+            print("Play with:  fo status   (see `fo help`)")
+        if len(meta["agents"]) > 1:
+            print("Agent players: %s (select with `fo --player AI_n ...`)" % ", ".join(meta["agents"]))
+        return 0
+    return 1
+
+
+def save_for_turn(gdir, turn):
+    files = sorted(glob.glob(os.path.join(gdir, "xdg", "data", "freeorion", "save", "*", "FreeOrion_%04d_*.mps" % turn)))
+    return files[-1] if files else None
+
+
+def run_autopilot(gdir, meta, until_turn):
+    """Runs the game with the stock AI in every seat until `until_turn`, stops it and returns that turn's save."""
+    proc = launch(gdir, meta, agents=[])
+    print("Autopilot: the stock AI plays every empire until turn %d (this takes a few seconds per turn) ..." % until_turn)
+    t0 = time.time()
+    last = 0
+    timeout = 120 + until_turn * 40
+    save = None
+    while time.time() - t0 < timeout:
+        if proc.poll() is not None:
+            print("ERROR: the game server exited during autopilot (code %s). See %s" % (proc.returncode, os.path.join(gdir, "server.out")))
+            return None
+        snaps = sorted(glob.glob(os.path.join(gdir, "replay", "turn_*.json")))
+        cur = int(os.path.basename(snaps[-1])[5:9]) if snaps else 0
+        if cur != last and cur % 10 == 0:
+            print("  ... turn %d" % cur)
+        last = cur
+        save = save_for_turn(gdir, until_turn)
+        if save and cur >= until_turn:
+            time.sleep(1.0)  # let the save file be written completely
+            break
+        time.sleep(0.5)
+    else:
+        print("ERROR: autopilot did not reach turn %d within %d s" % (until_turn, timeout))
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        pass
+    for _ in range(60):
+        if proc.poll() is not None:
+            break
+        time.sleep(0.25)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+    time.sleep(1.0)
+    if not save:
+        return None
+    # drop everything recorded after the hand-over turn: it will be re-played by the agent
+    for f in glob.glob(os.path.join(gdir, "xdg", "data", "freeorion", "save", "*", "FreeOrion_*.mps")):
+        try:
+            if int(os.path.basename(f).split("_")[1]) > until_turn:
+                os.unlink(f)
+        except Exception:
+            pass
+    for f in glob.glob(os.path.join(gdir, "replay", "turn_*.json")):
+        if int(os.path.basename(f)[5:9]) > until_turn:
+            os.unlink(f)
+    for f in glob.glob(os.path.join(gdir, "replay", "combats_*.json")):
+        if int(os.path.basename(f)[8:12]) >= until_turn:
+            os.unlink(f)
+    print("Autopilot finished; handing the empire over to the agent at turn %d." % until_turn)
+    return save
+
+
+def set_current(name):
+    link = os.path.join(GAMES_DIR, "current")
+    if os.path.islink(link) or os.path.exists(link):
+        os.unlink(link)
+    os.symlink(name, link)
+
+
+def latest_save(gdir):
+    saves = glob.glob(os.path.join(gdir, "xdg", "data", "freeorion", "save", "**", "*.mps"), recursive=True)
+    saves += glob.glob(os.path.join(gdir, "xdg", "data", "freeorion", "save", "**", "*.sav"), recursive=True)
+    if not saves:
+        return None
+    return max(saves, key=os.path.getmtime)
+
+
+def bridge_alive(gdir, agent):
+    """True if the agent's bridge socket accepts connections."""
+    import socket
+
+    path = os.path.join(gdir, agent + ".sock")
+    sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sk.settimeout(3.0)
+        sk.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        sk.close()
+
+
+def cmd_status(argv):
+    gdir = game_dir(argv[0] if argv else None)
+    meta = read_meta(gdir)
+    if not meta:
+        print("No such game: %s" % gdir)
+        return 1
+    pid = server_pid(gdir)
+    print("Game %s  (%s)" % (meta["name"], gdir))
+    print("  setup: %d systems, %d opponents (%s), seed %s, shape %s" % (meta["stars"], meta["opponents"], meta["aggression"], meta["seed"], meta["shape"]))
+    print("  server: %s" % ("running, pid %d, port %d" % (pid, meta["port"]) if pid else "NOT running"))
+    dead = False
+    for agent in meta["agents"]:
+        try:
+            with open(os.path.join(gdir, "players", agent, "status.json")) as f:
+                st = json.load(f)
+        except Exception:
+            print("  player %s: no status yet" % agent)
+            continue
+        if pid and not bridge_alive(gdir, agent):
+            dead = True
+            print("  player %s: AI client is DEAD (crashed or killed) - last known turn %s" % (agent, st.get("turn")))
+        elif not pid:
+            print("  player %s: stopped at turn %s" % (agent, st.get("turn")))
+        else:
+            state = "waiting for your orders" if st.get("turn_ready") else "server is processing the turn"
+            print("  player %s: turn %s, %s" % (agent, st.get("turn"), state))
+    sv = latest_save(gdir)
+    print("  latest autosave: %s" % (sv or "none"))
+    if dead:
+        print("  -> recover with: fo-game resume %s   (restarts from the latest autosave; orders of the unfinished turn are lost)" % meta["name"])
+    elif not pid:
+        print("  -> continue with: fo-game resume %s" % meta["name"])
+    return 0
+
+
+def cmd_list(argv):
+    cur = os.path.basename(game_dir(None)) if os.path.exists(os.path.join(GAMES_DIR, "current")) else None
+    for meta_path in sorted(glob.glob(os.path.join(GAMES_DIR, "*", "game.json"))):
+        gdir = os.path.dirname(meta_path)
+        if os.path.islink(gdir):
+            continue
+        meta = read_meta(gdir)
+        turn = "?"
+        try:
+            with open(os.path.join(gdir, "players", meta["agents"][0], "status.json")) as f:
+                turn = json.load(f).get("turn")
+        except Exception:
+            pass
+        print("%s %-20s turn %-4s %s  created %s" % ("*" if meta.get("name") == cur else " ", meta.get("name"), turn, "running" if server_pid(gdir) else "stopped", meta.get("created")))
+    return 0
+
+
+def cmd_stop(argv):
+    gdir = game_dir(argv[0] if argv else None)
+    pid = server_pid(gdir)
+    if not pid:
+        print("Game server is not running.")
+        return 0
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except Exception:
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(40):
+        if not server_pid(gdir):
+            break
+        time.sleep(0.25)
+    else:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    print("Game server stopped.")
+    return 0
+
+
+def cmd_resume(argv):
+    gdir = game_dir(argv[0] if argv else None)
+    meta = read_meta(gdir)
+    if not meta:
+        print("No such game.")
+        return 1
+    if server_pid(gdir):
+        if all(bridge_alive(gdir, agent) for agent in meta["agents"]):
+            print("Game %r is already running and its players are reachable; nothing to do." % meta["name"])
+            return 0
+        print("The server runs but an agent's AI client is dead: stopping the leftovers first.")
+        cmd_stop([meta["name"]])
+    sv = latest_save(gdir)
+    if not sv:
+        print("No autosave found to resume from.")
+        return 1
+    meta["port"] = free_port_pair()
+    with open(os.path.join(gdir, "game.json"), "w") as f:
+        json.dump(meta, f, indent=1)
+    proc = launch(gdir, meta, load_file=sv)
+    print("Resuming game %r from %s ..." % (meta["name"], sv))
+    if wait_ready(gdir, meta, proc):
+        print("Game resumed. Address it with `fo --game %s ...` (or FOAI_GAME=%s)." % (meta["name"], meta["name"]))
+        return 0
+    return 1
+
+
+def cmd_use(argv):
+    if not argv or not os.path.isdir(os.path.join(GAMES_DIR, argv[0])):
+        print("usage: fo-game use NAME (existing game)")
+        return 1
+    set_current(argv[0])
+    print("Current game is now %s" % argv[0])
+    return 0
+
+
+def cmd_logs(argv):
+    gdir = game_dir(argv[0] if argv else None)
+    meta = read_meta(gdir)
+    print("Logs of game %s:" % meta.get("name"))
+    print("  %s/players/<player>/commands.jsonl  every bridge command with its full output" % gdir)
+    print("  %s/players/<player>/orders.jsonl    orders sent each turn" % gdir)
+    print("  %s/players/<player>/messages.jsonl  chat and diplomacy received and sent" % gdir)
+    print("  %s/players/<player>/turns/          per-turn state snapshots as seen by the player" % gdir)
+    print("  %s/players/<player>/bridge.log      bridge diagnostics" % gdir)
+    print("  %s/replay/                          omniscient per-turn snapshots (replay)" % gdir)
+    print("  %s/players/<player>/status.json     current turn / readiness (for tooling)" % gdir)
+    print("  %s/freeoriond.log                   game server log (current run)" % gdir)
+    print("  %s/ai-logs/                         logs of all AI client processes (current run)" % gdir)
+    print("  %s/engine-logs/run_NN/              server and AI logs of earlier runs (before each stop/resume, autopilot phase)" % gdir)
+    print("  %s/server.out                       server start commands and console output of all runs" % gdir)
+    print("  %s/game.json                        game settings (seed, size, players, port)" % gdir)
+    print("  %s/xdg/data/freeorion/save/         autosaves (latest + every 25th turn)" % gdir)
+    print("  %s/replay.html, replay.json         produced by `fo-replay html` / `fo-replay bundle`" % gdir)
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    table = {"new": cmd_new, "status": cmd_status, "list": cmd_list, "stop": cmd_stop, "resume": cmd_resume, "use": cmd_use, "logs": cmd_logs}
+    if cmd not in table:
+        print(__doc__)
+        return 1
+    os.makedirs(GAMES_DIR, exist_ok=True)
+    return table[cmd](rest)
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)
