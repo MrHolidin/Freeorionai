@@ -1,0 +1,296 @@
+--- a/default/python/AI/ProductionAI.py
++++ b/default/python/AI/ProductionAI.py
+@@ -56,6 +56,7 @@
+ from production import print_building_list, print_capital_info, print_production_queue
+ from turn_state import (
+     get_all_empire_planets,
++    get_distance_to_enemy_supply,
+     get_colonized_planets,
+     get_colonized_planets_in_system,
+     get_empire_outposts,
+@@ -162,6 +163,7 @@
+     # next check for buildings etc, that could be placed on queue regardless of locally available PP
+     # next loop over resource groups, adding buildings & ships
+     print_production_queue()
++    _record_queue_spending()
+     universe = fo.getUniverse()
+ 
+     debug("Production Queue Management:")
+@@ -916,9 +918,13 @@
+     _, _, colony_build_choices = get_best_ship_info(PriorityType.PRODUCTION_COLONISATION)
+     military_emergency = PriorityAI.unmetThreat > (2.0 * MilitaryAI.get_tot_mil_rating())
+ 
+-    added_outposts = _keep_outposts_in_queue(capital_id, military_emergency, total_outpost_fleets, max_outpost_fleets)
++    warship_share, warship_extra_share = _warship_pp_share()
++    added_outposts = _keep_outposts_in_queue(
++        capital_id, military_emergency, total_outpost_fleets, max_outpost_fleets, warship_extra_share
++    )
+     total_outpost_fleets += added_outposts
+     queued_outpost_ships += added_outposts
++    _keep_warships_in_queue(capital_id, warship_share)
+ 
+     debug("Production Queue Priorities:")
+     filtered_priorities = {}
+@@ -1190,13 +1196,19 @@
+ # New ships are normally only enqueued from PP left over after the current queue (see the loop at the end of
+ # generate_production_orders), and a single warship or troop ship absorbs the whole 15-30 PP of a young empire
+ # for many turns, so outposts were built only on ~20 turns of 100 and then often starved behind other items.
+-OUTPOST_PP_SHARE = 0.4
++# FOAI (patch 13): 0.4 -> 0.3, and less (down to 0.15) while the warship reserve asks for more than its baseline.
++OUTPOST_PP_SHARE = 0.3
++OUTPOST_PP_SHARE_MIN = 0.15
+ OUTPOST_PP_WINDOW = 10  # turns
+ _outpost_pp_history: dict[int, tuple[float, float]] = {}  # turn -> (PP allocated to outposts, total PP)
+ 
+ 
+ def _keep_outposts_in_queue(
+-    capital_id: PlanetId, military_emergency: bool, total_outpost_fleets: int, max_outpost_fleets: int
++    capital_id: PlanetId,
++    military_emergency: bool,
++    total_outpost_fleets: int,
++    max_outpost_fleets: int,
++    warship_extra_share: float = 0.0,
+ ) -> int:
+     """
+     FOAI: keep outpost ships in the production queue and give them PP first, as long as the outposts got less than
+@@ -1219,7 +1231,9 @@
+         if aistate.get_ship_role(element.designID) in outpost_roles:
+             cost, time = empire.productionCostAndTime(element)
+             outpost_elements.append((index, element.allocation, element.blocksize * cost / max(time, 1)))
+-    _outpost_pp_history[turn] = (sum(alloc for _, alloc, _ in outpost_elements), total_pp)
++    # FOAI (patch 13): normally recorded by _record_queue_spending at the start of the turn; here the queue has
++    # already been reordered this turn and the allocations are those of the reordered queue
++    _outpost_pp_history.setdefault(turn, (sum(alloc for _, alloc, _ in outpost_elements), total_pp))
+     for old_turn in [t for t in _outpost_pp_history if t <= turn - OUTPOST_PP_WINDOW]:
+         del _outpost_pp_history[old_turn]
+     spent = sum(alloc for alloc, _ in _outpost_pp_history.values())
+@@ -1228,7 +1242,7 @@
+ 
+     if military_emergency or aistate.get_priority(PriorityType.PRODUCTION_OUTPOST) < 1:
+         return 0
+-    if share >= OUTPOST_PP_SHARE:
++    if share >= max(OUTPOST_PP_SHARE_MIN, OUTPOST_PP_SHARE - warship_extra_share):
+         debug("Outpost reserve: outposts got %.0f%% of PP in the last turns, nothing to do", 100 * share)
+         return 0
+ 
+@@ -1366,6 +1380,220 @@
+             warning("Failed enqueueing %s at planet %s, got result %d" % (building_name, planet, res))
+ 
+ 
++# FOAI (patch 13): a floor for warship production.
++# New ships are normally ordered only from PP left over after the queue (see the loop at the end of
++# generate_production_orders). With the outpost reserve (07) and colony buildings (11) at the front of the queue,
++# warships got 16% of all PP in the bench (28% with 01-09, 43-54% for the unchanged AI), the patched empires had
++# half the ships of the unchanged AI in mixed maniacal games and lost capitals to it. Now queued warships are kept
++# at the front of the queue as long as their full build rate is below a share of the PP: a baseline by aggression
++# (ramped in over the first turns), more when an enemy empire's supply range touches ours, and more when enemy
++# fleets seen near our systems are strong compared to our own fleet. This is a floor: more warships are still
++# ordered from left-over PP as before.
++WARSHIP_PP_SHARE = {
++    "beginner": 0.10,
++    "turtle": 0.15,
++    "cautious": 0.20,
++    "typical": 0.25,
++    "aggressive": 0.30,
++    "maniacal": 0.33,
++}
++WARSHIP_SHARE_RAMP = (8, 30)  # no floor before the first turn, full baseline from the second
++WARSHIP_SHARE_BORDER = 0.07  # an enemy empire's supply range is at most one jump from one of our systems
++WARSHIP_SHARE_THREAT_MAX = 0.25  # strong enemy fleets near our systems
++WARSHIP_SHARE_MAX = 0.6
++WARSHIP_MAX_BATCH = 4
++
++
++def _warship_pp_share() -> tuple[float, float]:
++    """
++    FOAI: share of PP that queued warships should be able to absorb this turn.
++
++    :return: (share, part of the share above the aggression baseline)
++    """
++    aistate = get_aistate()
++    turn = fo.currentTurn()
++    first, full = WARSHIP_SHARE_RAMP
++    if turn < first:
++        return 0.0, 0.0
++    ramp = min(1.0, (turn - first + 1) / float(full - first))
++    aggression = aistate.character.get_trait(Aggression).key
++    base = next((v for k, v in WARSHIP_PP_SHARE.items() if getattr(fo.aggression, k) == aggression), 0.25)
++
++    my_systems = set(get_owned_planets())
++    border = any(get_distance_to_enemy_supply(sys_id) <= 1 for sys_id in my_systems)
++    enemy_threat = 0.0
++    for sys_id in my_systems:
++        status = aistate.systemStatus.get(sys_id, {})
++        local = status.get("enemy_threat", 0.0)
++        near = max(
++            [aistate.systemStatus.get(n, {}).get("enemy_threat", 0.0) for n in status.get("neighbors", ())] + [0.0]
++        )
++        enemy_threat = max(enemy_threat, local, 0.7 * near)
++    my_rating = MilitaryAI.get_concentrated_tot_mil_rating()
++    ratio = enemy_threat**0.5 / max(1.0, my_rating**0.5)
++    extra = WARSHIP_SHARE_BORDER if border else 0.0
++    if ratio > 0.5:
++        extra += min(WARSHIP_SHARE_THREAT_MAX, 0.25 * (ratio - 0.5))
++    share = min(WARSHIP_SHARE_MAX, base * ramp + extra)
++    debug(
++        "Warship reserve: share %.2f (baseline %.2f x %.2f, border %s, enemy threat %.0f vs our %.0f -> %.2f)",
++        share,
++        base,
++        ramp,
++        border,
++        enemy_threat,
++        my_rating,
++        ratio,
++    )
++    return share, extra
++
++
++WARSHIP_PP_WINDOW = 10  # turns
++_warship_pp_history: dict[int, tuple[float, float]] = {}  # turn -> (PP allocated to warships, total PP)
++
++
++def _record_queue_spending() -> None:
++    """
++    FOAI (patch 13): PP allocated to warships and to outposts by the queue as the server left it, before this turn's
++    changes. (Allocations read later in the turn are those of the queue as already reordered this turn, e.g. with a
++    colony building moved to the front; with those the outpost reserve saw its share as ~0 in many turns.)
++    """
++    empire = fo.getEmpire()
++    aistate = get_aistate()
++    turn = fo.currentTurn()
++    warships = outposts = 0.0
++    for element in empire.productionQueue:
++        if element.buildType != EmpireProductionTypes.BT_SHIP:
++            continue
++        role = aistate.get_ship_role(element.designID)
++        if role in (ShipRoleType.MILITARY, ShipRoleType.MILITARY_ATTACK):
++            warships += element.allocation
++        elif role in (ShipRoleType.CIVILIAN_OUTPOST, ShipRoleType.BASE_OUTPOST):
++            outposts += element.allocation
++    _warship_pp_history[turn] = (warships, empire.productionPoints)
++    _outpost_pp_history[turn] = (outposts, empire.productionPoints)
++    debug("Queue spending last turn: warships %.1f, outposts %.1f of %.1f PP", warships, outposts, empire.productionPoints)
++
++
++def _keep_warships_in_queue(capital_id: PlanetId, share: float) -> None:
++    """
++    FOAI: let queued warships get `share` of the PP (see WARSHIP_PP_SHARE).
++
++    A queue item takes PP up to its full rate (cost / minimum build time) in queue order, and one warship's rate can
++    exceed the whole PP of a young empire. So the warships are not simply put first: they are placed after the
++    leading other items whose full rates add up to (1 - share) of the PP, with the share corrected by what warships
++    actually got during the last WARSHIP_PP_WINDOW turns; and a new warship is enqueued when the queued ones cannot
++    absorb the share.
++    """
++    if capital_id is None or capital_id == INVALID_ID:
++        return
++    empire = fo.getEmpire()
++    aistate = get_aistate()
++    queue = empire.productionQueue
++    turn = fo.currentTurn()
++    total_pp = empire.productionPoints
++    military_roles = (ShipRoleType.MILITARY, ShipRoleType.MILITARY_ATTACK)
++
++    def scan():
++        result = []  # (is warship, allocation, full rate) in queue order
++        for index in range(len(queue)):
++            element = queue[index]
++            cost, time = empire.productionCostAndTime(element)
++            rate = element.blocksize * cost / max(time, 1) if element.turnsLeft != -1 else 0.0
++            warship = (
++                element.buildType == EmpireProductionTypes.BT_SHIP
++                and aistate.get_ship_role(element.designID) in military_roles
++            )
++            result.append((warship, element.allocation, rate))
++        return result
++
++    elements = scan()
++    _warship_pp_history.setdefault(turn, (sum(alloc for war, alloc, _ in elements if war), total_pp))
++    for old_turn in [t for t in _warship_pp_history if t <= turn - WARSHIP_PP_WINDOW]:
++        del _warship_pp_history[old_turn]
++    spent = sum(alloc for alloc, _ in _warship_pp_history.values())
++    available = sum(pp for _, pp in _warship_pp_history.values())
++    past_share = spent / available if available > 0 else 0.0
++    if share <= 0:
++        return
++    effective_share = max(0.0, min(0.9, share + 0.5 * (share - past_share)))
++    capacity = sum(rate for war, _, rate in elements if war)
++    debug(
++        "Warship reserve: share %.2f, got %.2f in the last %d turns -> aim at %.2f of %.1f PP; "
++        "%d queued warship items with full rate %.1f",
++        share,
++        past_share,
++        len(_warship_pp_history),
++        effective_share,
++        total_pp,
++        sum(1 for war, _, _ in elements if war),
++        capacity,
++    )
++
++    # not enough warships queued: add the best one in the capital's resource group
++    if capacity < 0.95 * effective_share * total_pp:
++        planet_set = None
++        for element in empire.planetsWithAvailablePP:
++            if capital_id in element.key():
++                planet_set = tuple(element.key())
++                break
++        choices = get_best_ship_ratings(planet_set) if planet_set else []
++        if choices:
++            _, loc, design_id, design = choices[0]
++            per_turn = float(design.productionCost(empire.empireID, loc)) / max(
++                1, design.productionTime(empire.empireID, loc)
++            )
++            missing = effective_share * total_pp - capacity
++            number = max(1, min(WARSHIP_MAX_BATCH, int(missing / max(per_turn, 0.1) + 0.5)))
++            if fo.issueEnqueueShipProductionOrder(design_id, loc):
++                if number > 1:
++                    fo.issueChangeProductionQuantityOrder(queue.size - 1, 1, number)
++                debug(
++                    "Warship reserve: enqueued %d x %s (%.1f PP/turn each) at %s",
++                    number,
++                    design.name,
++                    per_turn,
++                    PlanetUtilsAI.planet_string(loc),
++                )
++                fo.updateProductionQueue()
++                elements = scan()
++        else:
++            debug("Warship reserve: no warship design available")
++
++    # place the warships after the leading other items that take (1 - effective_share) of the PP
++    # (an item that would overshoot that budget goes behind the warships while they got less than their share)
++    others_budget = (1.0 - effective_share) * total_pp
++    position = 0  # queue index where the first warship should be
++    cum = 0.0
++    for war, _, rate in elements:
++        if not war:
++            if cum >= others_budget or (cum + rate > others_budget and past_share < share):
++                break
++            cum += rate
++        position += 1
++    # current order -> wanted order: the leading others, then all warships (keeping their order), then the rest
++    order = list(range(len(elements)))
++    lead = [i for i in order[:position] if not elements[i][0]]
++    wars = [i for i in order if elements[i][0]]
++    rest = [i for i in order[position:] if not elements[i][0]]
++    wanted = lead + wars + rest
++    if wanted == order:
++        return
++    current = order[:]  # current[k] = original index of the item at queue position k
++    moves = 0
++    for k, original in enumerate(wanted):
++        index = current.index(original)
++        if index != k:
++            res = fo.issueRequeueProductionOrder(index, k)
++            current.insert(k, current.pop(index))
++            moves += 1
++            if not res:
++                warning("Warship reserve: failed to move queue item %d to %d", index, k)
++    if moves:
++        debug("Warship reserve: %d moves, warships now from queue position %d (others first: %.1f PP)", moves, len(lead), cum)
++        fo.updateProductionQueue()
++
++
+ def _get_queued_buildings(pid: PlanetId) -> list[BuildingName]:
+     debug("Buildings already in Production Queue:")
+     capital_queued_buildings = _get_queued_buildings_for_planet(pid)

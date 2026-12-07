@@ -1,0 +1,239 @@
+--- a/default/python/AI/ProductionAI.py
++++ b/default/python/AI/ProductionAI.py
+@@ -111,9 +111,19 @@
+         f"built: {num_built}, enqueued: {num_enqueued}, num_species: {num_species}, turn: {fo.currentTurn()}, "
+         f"importance: {importance}"
+     )
++    # FOAI (patch 14): BLD_TRANSLATOR costs 320 PP. The first one gives a social policy slot; every one adds only
++    # 0.5 x sqrt(number of our species) IP, and only if its planet has influence focus (buildings/TRANSLATOR.focs.txt),
++    # i.e. about +0.8 IP for 320 PP. In the bench (patches 01-12) the AIs spent 11.7% of all PP on translators (483 PP
++    # per empire by turn 150, 244 for the unchanged AI). Now: one translator, and only once it costs at most
++    # TRANSLATOR_MAX_TURNS_OF_PP turns of the empire's PP.
++    if num_enqueued + num_built >= 1 or translator_cost > TRANSLATOR_MAX_TURNS_OF_PP * fo.getEmpire().productionPoints:
++        return 0
+     return int(importance)
+ 
+ 
++TRANSLATOR_MAX_TURNS_OF_PP = 6
++
++
+ def _get_capital_info() -> tuple[PlanetId, "fo.planet", SystemId]:
+     capital_id = PlanetUtilsAI.get_capital()
+     if capital_id is None or capital_id == INVALID_ID:
+@@ -1305,9 +1315,17 @@
+ # fewer than 1 + PP / COLONY_BUILDING_PP_PER_SLOT colony buildings are in the queue.
+ OWNED_OUTPOST_MIN_COLONY_SCORE = 5.0
+ COLONY_BUILDING_PP_PER_SLOT = 20.0
++# FOAI (patch 14): a colony building must pay back its cost within the horizon of colony_value.estimate_colony_return
++# (PP + RP minus the extra influence upkeep, population growing from 1); among the species that can live there the
++# one with the best return is built, and the planets with the best return per PP come first.
++COLONY_MIN_RETURN = 1.0  # sum over the horizon / building cost
+ 
+ 
+ def _enqueue_colony_buildings() -> None:
++    # imported here: colony_value imports colonization.calculate_stability, which imports PolicyAI -> ResearchAI ->
++    # ProductionAI
++    from colonization.colony_value import COLONY_HORIZON, estimate_colony_return
++
+     empire = fo.getEmpire()
+     universe = fo.getUniverse()
+     # ignore acquired-under-construction colony buildings for which our empire lacks the species
+@@ -1325,8 +1343,11 @@
+         cost, time = empire.productionCostAndTime(element)
+         if element.allocation < 0.95 * cost / max(time, 1):
+             if index != 0:
++                # FOAI (patch 14): read the element before the requeue; afterwards it may point to freed memory
++                # (UnicodeDecodeError on element.name aborted the production orders of that turn)
++                name, allocation = element.name, element.allocation
+                 res = fo.issueRequeueProductionOrder(index, 0)
+-                debug("Colony buildings: moving %s (%.1f PP) to the front, result %d", element.name, element.allocation, res)
++                debug("Colony buildings: moving %s (%.1f PP) to the front, result %d", name, allocation, res)
+                 fo.updateProductionQueue()
+             break
+     max_queued = 1 + int(empire.productionPoints / COLONY_BUILDING_PP_PER_SLOT)
+@@ -1344,6 +1365,8 @@
+             or already_has_completed_colony_building(pid)
+         ):
+             continue
++        best = None
++        planet = universe.getPlanet(pid)
+         for rating in ratings:
+             score, species_name = rating[0], rating[1]
+             if score <= OWNED_OUTPOST_MIN_COLONY_SCORE:
+@@ -1357,16 +1380,38 @@
+                 and building_type.canBeEnqueued(empire.empireID, pid)
+                 and empire.canBuild(fo.buildType.BT_BUILDING, building_name, pid)
+             ):
+-                candidates.append((score, pid, building_name))
+-                break
++                cost = building_type.productionCost(empire.empireID, pid)
++                ret = estimate_colony_return(planet, species_name)
++                debug(
++                    "Colony buildings: %s %s rating %.1f, cost %.0f, return %.0f over %d turns "
++                    "(%.1f/turn at the end, max pop %.1f, stability %.1f, upkeep %.2f IP x %.1f)",
++                    planet.name,
++                    species_name,
++                    score,
++                    cost,
++                    ret.value,
++                    COLONY_HORIZON,
++                    ret.per_turn,
++                    ret.max_pop,
++                    ret.stability,
++                    ret.upkeep,
++                    ret.ip_weight,
++                )
++                if ret.value < COLONY_MIN_RETURN * cost:
++                    continue
++                roi = ret.value / max(cost, 1.0)
++                if best is None or roi > best[0]:
++                    best = (roi, score, pid, building_name)
++        if best:
++            candidates.append(best)
+     candidates.sort(reverse=True)
+     debug(
+-        "Colony buildings: %d queued, limit %d, candidates %s",
++        "Colony buildings: %d queued, limit %d, candidates (return/cost, rating, planet, building) %s",
+         len(queued_clny_bld_locs),
+         max_queued,
+-        [(round(score, 1), pid, name) for score, pid, name in candidates],
++        [(round(roi, 2), round(score, 1), pid, name) for roi, score, pid, name in candidates],
+     )
+-    for score, pid, building_name in candidates[: max_queued - len(queued_clny_bld_locs)]:
++    for _roi, score, pid, building_name in candidates[: max_queued - len(queued_clny_bld_locs)]:
+         planet = universe.getPlanet(pid)
+         # We may have conquered a planet with a queued colony.
+         # If we want to build another species, we have to remove the queued one.
+--- /dev/null
++++ b/default/python/AI/colonization/colony_value.py
+@@ -0,0 +1,130 @@
++"""
++FOAI (patch 14): what a new colony pays back, in PP-equivalents, over a fixed horizon.
++
++The colony ratings in calculate_planet_colonization_rating are in "priority" units and use the final population,
++with no growth time and no cost. Measured in bench games (replays, patches 01-12, colonies founded on turns 20-60):
++a species colony has 2 pop at founding, 4 at 10 turns, 6.6 at 20, 9-10 at 30-40 turns, and yields 0.8 PP + 1.5 RP
++at 20 turns and 1.5 PP + 2.4 RP at 40 turns while it costs 0.7-1.0 IP a turn; an Exobot colony stays at 2-3.5 pop
++and yields about 1 PP + 1 RP for about 1.1 IP. The capital, with Culture Archives (+0.5 PP per pop on any focus)
++and its large population, makes most of the output. So a colony building that costs 60-90 PP pays back, if at all,
++after 40-80 turns, and small colonies only with the flat per-planet bonuses (Adaptive Automation +2 PP, Nascent AI
+++1 RP, both need stability >= 10).
++
++estimate_colony_return() simulates the population (the game's growth formula: +10% x pop x (1 + (1 - pop)/target)
++per turn, from 1 pop), the stability meter (+1 a turn from 0), the better of industry and research focus (the AI's
++own calculate_production / calculate_research), the flat bonuses, and the extra colony upkeep in influence
++(0.4 x sqrt(colonies + 0.25 x outposts) per colony, see species_macros/influence.py) over COLONY_HORIZON turns.
++"""
++from collections import namedtuple
++
++import freeOrionAIInterface as fo
++import AIDependencies
++from colonization.calculate_population import calc_max_pop
++from colonization.calculate_production import calculate_production
++from colonization.calculate_research import calculate_research
++from colonization.calculate_stability import calculate_stability
++from freeorion_tools import get_named_real, tech_soon_available
++from freeorion_tools.caching import cache_for_current_turn
++from PlanetUtilsAI import get_empire_populated_planets
++from turn_state import get_empire_outposts, get_empire_planets_by_species
++
++COLONY_HORIZON = 60  # turns after the colony is founded
++GROWTH_RATE = 0.1  # macros/misc.py GROWTH_RATE_FACTOR without policies
++START_POP = 1.0
++
++ColonyReturn = namedtuple("ColonyReturn", ["value", "per_turn", "max_pop", "stability", "upkeep", "ip_weight"])
++
++
++def _colony_upkeep(num_exobots: int, num_normal: int, num_outpost: int) -> float:
++    colonies = num_exobots + num_normal - 1  # the capital pays nothing
++    per_colony = get_named_real("COLONY_ADMIN_COSTS_PER_PLANET")
++    outpost_factor = get_named_real("OUTPOST_RELATIVE_ADMIN_COUNT")
++    return max(0, colonies) * per_colony * max(0.0, num_normal + outpost_factor * (num_exobots + num_outpost)) ** 0.5
++
++
++def marginal_upkeep(species_name: str) -> float:
++    """Extra IP per turn the empire pays after turning one of its outposts into a colony of species_name."""
++    num_exobots = len(get_empire_planets_by_species().get("SP_EXOBOT", []))
++    num_normal = len(get_empire_populated_planets()) - num_exobots
++    num_outpost = len(get_empire_outposts())
++    before = _colony_upkeep(num_exobots, num_normal, num_outpost)
++    if species_name == "SP_EXOBOT":
++        after = _colony_upkeep(num_exobots + 1, num_normal, num_outpost - 1)
++    else:
++        after = _colony_upkeep(num_exobots, num_normal + 1, num_outpost - 1)
++    return max(0.0, after - before)
++
++
++def influence_weight() -> float:
++    """PP-equivalent of one IP: dearer when the stockpile is low and the income negative, cheaper with a big stock."""
++    empire = fo.getEmpire()
++    stockpile = empire.resourceAvailable(fo.resourceType.influence)
++    income = empire.resourceProduction(fo.resourceType.influence)
++    if stockpile < 20 and income < 1:
++        return 1.5
++    if stockpile > 80 and income > 0:
++        return 0.6
++    return 1.0
++
++
++@cache_for_current_turn
++def _stability_offset() -> float:
++    """
++    Median of (actual target stability - calculate_stability) over our colonies except the capital.
++    calculate_stability misses some effects: in a bench game it gave Exobots 7 where our Exobot colonies had 15-19.
++    """
++    universe = fo.getUniverse()
++    capital_id = fo.getEmpire().capitalID
++    diffs = []
++    for planet in get_empire_populated_planets():
++        if planet.id == capital_id:
++            continue
++        species = fo.getSpecies(planet.speciesName)
++        if species:
++            target = planet.currentMeterValue(fo.meterType.targetHappiness)
++            diffs.append(target - calculate_stability(universe.getPlanet(planet.id), species))
++    diffs.sort()
++    return diffs[len(diffs) // 2] if diffs else 0.0
++
++
++def estimate_colony_return(planet: "fo.planet", species_name: str) -> ColonyReturn:
++    """Sum over COLONY_HORIZON turns of the colony's PP + RP minus its influence upkeep (PP-equivalents)."""
++    species = fo.getSpecies(species_name)
++    if not planet or not species:
++        return ColonyReturn(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
++    max_pop = calc_max_pop(planet, species, [])
++    stability = calculate_stability(planet, species) + _stability_offset()
++    upkeep = marginal_upkeep(species_name)
++    ip_weight = influence_weight()
++    if max_pop <= 0:
++        return ColonyReturn(-COLONY_HORIZON * upkeep * ip_weight, -upkeep * ip_weight, max_pop, stability, upkeep, ip_weight)
++    # focus output is (nearly) linear in the population: a + b * pop
++    pop_hi = max(max_pop, 2.0)
++    ind_hi = calculate_production(planet, species, pop_hi, stability)
++    ind_lo = calculate_production(planet, species, 1.0, stability)
++    res_hi = calculate_research(planet, species, pop_hi, stability)
++    res_lo = calculate_research(planet, species, 1.0, stability)
++    ind_b = (ind_hi - ind_lo) / (pop_hi - 1.0)
++    res_b = (res_hi - res_lo) / (pop_hi - 1.0)
++    ind_a = ind_lo - ind_b
++    res_a = res_lo - res_b
++    flat_min_stability = get_named_real("PRO_ADAPTIVE_AUTO_MIN_STABILITY")
++    flat = 0.0
++    if tech_soon_available(AIDependencies.PRO_AUTO_1, 3):
++        flat += get_named_real("PRO_ADAPTIVE_AUTO_TARGET_INDUSTRY_FLAT")
++    if tech_soon_available(AIDependencies.LRN_ARTIF_MINDS_1, 3):
++        flat += get_named_real("LRN_NASCENT_AI_TARGET_RESEARCH_FLAT")
++
++    value = 0.0
++    pop = START_POP
++    per_turn = 0.0
++    for age in range(1, COLONY_HORIZON + 1):
++        if pop < max_pop:
++            pop = min(max_pop, pop + pop * GROWTH_RATE * (1 + (1 - pop) / max_pop))
++        current_stability = min(stability, float(age))
++        output = max(0.0, ind_a + ind_b * pop, res_a + res_b * pop) if current_stability >= 5 else 0.0
++        if current_stability >= flat_min_stability:
++            output += flat
++        per_turn = output - upkeep * ip_weight
++        value += per_turn
++    return ColonyReturn(value, per_turn, max_pop, stability, upkeep, ip_weight)
