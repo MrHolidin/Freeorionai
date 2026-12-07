@@ -37,3 +37,13 @@ Omniscient per-turn snapshots and combat records written by the server. See REPL
 | `server.out` | stdout/stderr of the server and the exact command line of every launch/resume |
 | `game.json` | game setup (seed, sizes, opponents, ports, which players are agents) |
 | `xdg/data/freeorion/save/<name>/*.mps` | autosaves (the newest 5 and one every 25 turns are kept); `fo-game resume` uses the newest |
+
+## JSON data added in the species-test round
+
+- `fo species <SP>`: `trait_effects` (list of `{trait, effect, pedia}`: the concrete effect of each gameplay trait
+  and the stringtable key that describes it) and the full `description`.
+- `fo targets`: per candidate `pending` (own ships already ordered or flying there to settle/invade) and
+  `special_opinions` (specials on the planet that one of your species likes or dislikes). The text output adds a
+  table of enemy colonies (empires at war) within the jump range.
+- `fo score`: list of `{empire, name, me, score}`; score = 10 x populated planets + 3 x outposts + 2 x PP + 1 x RP
+  from the public statistics (one turn behind).

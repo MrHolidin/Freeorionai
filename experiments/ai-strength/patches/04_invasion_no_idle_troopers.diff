@@ -1,0 +1,14 @@
+--- a/default/python/AI/PriorityAI.py
++++ b/default/python/AI/PriorityAI.py
+@@ -441,6 +441,11 @@
+     troop_ships_needed = math.ceil(
+         (troops_needed - (total_troop_capacity + queued_troop_capacity)) / troops_per_best_ship
+     )
++    if troop_ships_needed <= 0:
++        # FOAI: the formula below still gives a priority of 90+ (often the top production priority) when the
++        # existing and queued troop ships already cover every allotted target. That made AIs pile up idle troop
++        # ships (one empire had 15 troopers, 13 of them unassigned for 40+ turns) instead of expanding.
++        return 0
+ 
+     # invasion_priority = max( 10+ 200*max(0, troop_ships_needed ) , int(0.1* total_val) )
+     invasion_priority = multiplier * (30 + 150 * max(0, troop_ships_needed))

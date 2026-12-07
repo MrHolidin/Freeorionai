@@ -1,0 +1,274 @@
+#!/usr/bin/python3.12
+"""fo-bench - measure how well the stock FreeOrion AI plays: games where the stock AI plays every empire.
+
+  fo-bench run [options]        play one all-AI game up to a turn and write a summary (see `fo-bench run --help`)
+  fo-bench report SUMMARY...    compare summaries grouped by label (markdown table on stdout)
+
+Typical A/B test of an AI change: run the same seeds with the unchanged AI (label "base") and with the change
+applied to src/freeorion/default/python/AI (another label), then `fo-bench report */summary.json`.
+The GitHub workflow .github/workflows/ai-bench.yml does exactly that.
+
+Score per empire (as `fo score`): 10 x populated planets + 3 x outposts + 2 x PP + 1 x RP; an eliminated empire scores 0.
+"""
+import argparse
+import glob
+import json
+import os
+import signal
+import statistics
+import sys
+import time
+from importlib.machinery import SourceFileLoader
+
+BIN = os.path.dirname(os.path.abspath(__file__))
+fg = SourceFileLoader("fo_game", os.path.join(BIN, "fo-game")).load_module()
+
+
+def turn_file(gdir, turn):
+    return os.path.join(gdir, "replay", "turn_%04d.json" % turn)
+
+
+def latest_turn(gdir):
+    snaps = sorted(glob.glob(os.path.join(gdir, "replay", "turn_*.json")))
+    return int(os.path.basename(snaps[-1])[5:9]) if snaps else 0
+
+
+def empire_stats(snap):
+    """Per empire: populated planets, outposts, PP, RP, techs, score, from a replay snapshot."""
+    out = {}
+    for e in snap["empires"]:
+        eid = e["id"]
+        populated = outposts = 0
+        pop = 0.0
+        for p in snap["planets"]:
+            if p.get("owner") != eid:
+                continue
+            if p.get("species"):
+                populated += 1
+                pop += p.get("pop") or 0.0
+            else:
+                outposts += 1
+        pp = e.get("pp") or 0.0
+        rp = e.get("rp") or 0.0
+        dead = bool(e.get("eliminated")) or (populated + outposts == 0)
+        score = 0.0 if dead else 10 * populated + 3 * outposts + 2 * pp + rp
+        ships = sum(len(f.get("ships") or []) for f in snap.get("fleets", []) if f.get("owner") == eid and not f.get("monster"))
+        out[str(eid)] = {
+            "name": e.get("name"),
+            "populated": populated,
+            "outposts": outposts,
+            "pop": round(pop, 1),
+            "pp": round(pp, 1),
+            "rp": round(rp, 1),
+            "techs": e.get("techs") if isinstance(e.get("techs"), int) else len(e.get("tech_list") or []),
+            "ships": ships,
+            "eliminated": dead,
+            "score": round(score, 1),
+        }
+    return out
+
+
+def stop(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        pass
+    for _ in range(60):
+        if proc.poll() is not None:
+            return
+        time.sleep(0.25)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def cmd_run(argv):
+    ap = argparse.ArgumentParser(prog="fo-bench run", description="Play one game with the stock AI in every seat and summarise it.")
+    ap.add_argument("--name", help="game name (default: bench-<label>-<seed>)")
+    ap.add_argument("--label", default="base", help="label of the AI variant being measured (default: base)")
+    ap.add_argument("--seed", required=True, help="galaxy seed; the same seed gives the same galaxy and species")
+    ap.add_argument("--turns", type=int, default=100, help="play until this turn (default 100)")
+    ap.add_argument("--players", type=int, default=6, help="number of empires (default 6)")
+    ap.add_argument("--stars", type=int, default=90, help="number of star systems (default 90)")
+    ap.add_argument("--aggression", choices=fg.AGGRESSIONS, default="maniacal")
+    ap.add_argument("--checkpoints", default="25,50,75,100", help="turns to record (default 25,50,75,100; capped at --turns)")
+    ap.add_argument("--timeout", type=int, default=0, help="seconds before giving up (default 300 + 30 per turn)")
+    ap.add_argument("--out", help="also write the summary JSON here")
+    a = ap.parse_args(argv)
+
+    os.makedirs(fg.GAMES_DIR, exist_ok=True)
+    name = a.name or "bench-%s-%s" % (a.label.replace("+", "_"), a.seed)
+    gdir = os.path.join(fg.GAMES_DIR, name)
+    if os.path.exists(gdir):
+        raise SystemExit("game %r already exists (%s)" % (name, gdir))
+    if not os.path.exists(fg.SERVER_EXE):
+        raise SystemExit("server binary %s not found (run bin/setup-freeorion first)" % fg.SERVER_EXE)
+    os.makedirs(gdir)
+    meta = {
+        "name": name,
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "seed": a.seed,
+        "stars": a.stars,
+        "players": a.players,
+        "opponents": a.players,
+        "agents": [],
+        "aggression": a.aggression,
+        "shape": "disc",
+        "age": "medium",
+        "planets": "medium",
+        "starlanes": "medium",
+        "specials": "medium",
+        "natives": "medium",
+        "monsters": "low",
+        "species": fg.pick_species(a.seed, a.players, None),
+        "empire_names": {},
+        "port": fg.free_port_pair(name),
+        "bench": {"label": a.label, "turns": a.turns},
+    }
+    with open(os.path.join(gdir, "game.json"), "w") as f:
+        json.dump(meta, f, indent=1)
+
+    print("bench %s: label %s, seed %s, %d empires, %d systems, aggression %s, until turn %d"
+          % (name, a.label, a.seed, a.players, a.stars, a.aggression, a.turns), flush=True)
+    t0 = time.time()
+    timeout = a.timeout or (300 + 30 * a.turns)
+    proc = fg.launch(gdir, meta, agents=[])
+    last = 0
+    ok = False
+    try:
+        while time.time() - t0 < timeout:
+            if proc.poll() is not None:
+                print("ERROR: the server exited (code %s); see %s" % (proc.returncode, os.path.join(gdir, "server.out")))
+                break
+            cur = latest_turn(gdir)
+            if cur // 10 != last // 10:
+                print("  turn %d  (%.0f s)" % (cur, time.time() - t0), flush=True)
+            last = cur
+            if cur >= a.turns and os.path.exists(turn_file(gdir, a.turns)):
+                time.sleep(1.0)
+                ok = True
+                break
+            time.sleep(1.0)
+        else:
+            print("ERROR: turn %d not reached within %d s (reached %d)" % (a.turns, timeout, last))
+    finally:
+        stop(proc)
+    elapsed = time.time() - t0
+
+    checkpoints = sorted({min(int(x), a.turns) for x in a.checkpoints.split(",") if x.strip()} | {a.turns})
+    summary = {
+        "name": name, "label": a.label, "seed": a.seed, "players": a.players, "stars": a.stars,
+        "aggression": a.aggression, "turns": a.turns, "reached": latest_turn(gdir), "complete": ok,
+        "seconds": round(elapsed), "species": meta["species"], "checkpoints": {},
+    }
+    for t in checkpoints:
+        path = turn_file(gdir, t)
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            snap = json.load(f)
+        emp = empire_stats(snap)
+        scores = [e["score"] for e in emp.values()]
+        summary["checkpoints"][str(t)] = {"empires": emp, "mean_score": round(statistics.mean(scores), 1) if scores else 0}
+    for path in [os.path.join(gdir, "summary.json")] + ([a.out] if a.out else []):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(summary, f, indent=1)
+    print("reached turn %d in %.0f s; summary: %s" % (summary["reached"], elapsed, os.path.join(gdir, "summary.json")))
+    for t, cp in summary["checkpoints"].items():
+        print("  turn %s: mean score %.1f" % (t, cp["mean_score"]))
+    return 0 if ok else 1
+
+
+FIELDS = [("score", "score"), ("populated", "populated"), ("outposts", "outposts"), ("pp", "PP"), ("rp", "RP"),
+          ("techs", "techs"), ("ships", "ships")]
+
+
+def mean(xs):
+    return statistics.mean(xs) if xs else float("nan")
+
+
+def cmd_report(argv):
+    ap = argparse.ArgumentParser(prog="fo-bench report", description="Compare bench summaries grouped by label.")
+    ap.add_argument("files", nargs="+", help="summary.json files (globs are expanded)")
+    ap.add_argument("--base", default="base", help="label the others are compared with (default: base)")
+    a = ap.parse_args(argv)
+    files = []
+    for x in a.files:
+        files += sorted(glob.glob(x)) or [x]
+    runs = []
+    for p in files:
+        try:
+            with open(p) as f:
+                runs.append(json.load(f))
+        except Exception as e:
+            print("skipping %s: %s" % (p, e), file=sys.stderr)
+    if not runs:
+        print("no summaries")
+        return 1
+    labels = sorted({r["label"] for r in runs}, key=lambda l: (l != a.base, l))
+    turns = sorted({int(t) for r in runs for t in r["checkpoints"]})
+    print("# Stock AI benchmark")
+    print()
+    print("%d games. Values are means per empire over all empires of all games with that label "
+          "(every empire is played by the stock AI)." % len(runs))
+    print()
+    print("| label | games | complete | seeds | mean time, s |")
+    print("|---|---|---|---|---|")
+    for l in labels:
+        rs = [r for r in runs if r["label"] == l]
+        print("| %s | %d | %d | %s | %.0f |" % (l, len(rs), sum(1 for r in rs if r.get("complete")),
+                                              ", ".join(sorted({str(r["seed"]) for r in rs})), mean([r["seconds"] for r in rs])))
+    for t in turns:
+        print()
+        print("## Turn %d" % t)
+        print()
+        print("| label | " + " | ".join(h for _, h in FIELDS) + " | eliminated |")
+        print("|---|" + "---|" * (len(FIELDS) + 1))
+        rows = {}
+        for l in labels:
+            emps = [e for r in runs if r["label"] == l and str(t) in r["checkpoints"] for e in r["checkpoints"][str(t)]["empires"].values()]
+            if not emps:
+                continue
+            rows[l] = {k: mean([e[k] for e in emps]) for k, _ in FIELDS}
+            dead = sum(1 for e in emps if e["eliminated"])
+            print("| %s | " % l + " | ".join("%.1f" % rows[l][k] for k, _ in FIELDS) + " | %d of %d |" % (dead, len(emps)))
+        if a.base in rows:
+            for l in labels:
+                if l == a.base or l not in rows:
+                    continue
+                print("| %s vs %s | " % (l, a.base) + " | ".join("%+.1f" % (rows[l][k] - rows[a.base][k]) for k, _ in FIELDS) + " | |")
+            # paired by seed: mean score difference per seed
+            for l in labels:
+                if l == a.base:
+                    continue
+                diffs = []
+                for seed in sorted({str(r["seed"]) for r in runs}):
+                    def seed_mean(lab):
+                        xs = [r["checkpoints"][str(t)]["mean_score"] for r in runs
+                              if r["label"] == lab and str(r["seed"]) == seed and str(t) in r["checkpoints"]]
+                        return mean(xs) if xs else None
+                    b, v = seed_mean(a.base), seed_mean(l)
+                    if b is not None and v is not None:
+                        diffs.append((seed, v - b))
+                if diffs:
+                    print()
+                    print("Score difference %s - %s by seed: %s" % (l, a.base, ", ".join("%s %+.1f" % d for d in diffs)))
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    table = {"run": cmd_run, "report": cmd_report}
+    if argv[0] not in table:
+        print(__doc__)
+        return 1
+    return table[argv[0]](argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

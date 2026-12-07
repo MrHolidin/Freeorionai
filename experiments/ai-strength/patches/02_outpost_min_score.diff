@@ -1,0 +1,66 @@
+--- a/default/python/AI/ColonisationAI.py
++++ b/default/python/AI/ColonisationAI.py
+@@ -12,7 +12,7 @@
+ from colonization.calculate_planet_colonization_rating import (
+     calculate_planet_colonization_rating,
+ )
+-from colonization.colony_score import MINIMUM_COLONY_SCORE
++from colonization.colony_score import MINIMUM_COLONY_SCORE, MINIMUM_OUTPOST_SCORE
+ from common.print_utils import Number, Sequence, Table, Text
+ from empire.colony_builders import can_build_colony_for_species, get_colony_builders
+ from EnumsAI import EmpireProductionTypes, MissionType, PriorityType, ShipRoleType
+@@ -276,11 +276,17 @@
+         elif fo.currentTurn() < 80:
+             cost *= 0.8  # will be making fast-ish tech progress so value is underestimated
+ 
+-    potential_targets = [
+-        (pid, (score, specName))
+-        for (pid, (score, specName)) in evaluated_planets
+-        if score > (0.8 * cost) and score > MINIMUM_COLONY_SCORE
+-    ]
++    if mission_type == MissionType.OUTPOST:
++        # FOAI: plain outposts are cheap and only rated by their location, see MINIMUM_OUTPOST_SCORE
++        potential_targets = [
++            (pid, (score, specName)) for (pid, (score, specName)) in evaluated_planets if score > MINIMUM_OUTPOST_SCORE
++        ]
++    else:
++        potential_targets = [
++            (pid, (score, specName))
++            for (pid, (score, specName)) in evaluated_planets
++            if score > (0.8 * cost) and score > MINIMUM_COLONY_SCORE
++        ]
+ 
+     debug(f"Colony/outpost ship matching: fleets {fleet_pool} to planets {evaluated_planets}")
+ 
+--- a/default/python/AI/PriorityAI.py	2026-12-07 14:47:47.495914117 +0000
++++ b/default/python/AI/PriorityAI.py	2026-12-07 14:48:13.819443107 +0000
+@@ -13,6 +13,7 @@
+ import PlanetUtilsAI
+ import ResearchAI
+ from AIDependencies import INVALID_ID
++from colonization.colony_score import MINIMUM_OUTPOST_SCORE
+ from aistate_interface import get_aistate
+ from empire.colony_builders import (
+     can_build_colony_for_species,
+@@ -360,7 +361,7 @@
+         [
+             pid
+             for (pid, (score, specName)) in get_colonisable_outpost_ids().items()
+-            if score > max(1.0 * base_outpost_cost / 3.0, ColonisationAI.MINIMUM_COLONY_SCORE)
++            if score > MINIMUM_OUTPOST_SCORE
+         ][:allotted_outpost_targets]
+     )
+     if num_outpost_targets == 0 or not tech_is_complete(AIDependencies.OUTPOSTING_TECH):
+--- a/default/python/AI/colonization/colony_score.py	2026-12-07 14:47:47.521586171 +0000
++++ b/default/python/AI/colonization/colony_score.py	2026-12-07 14:48:13.818727715 +0000
+@@ -4,6 +4,10 @@
+ 
+ # Minimum evaluation score that a planet must reach to it is considered for outposting or colonizing.
+ MINIMUM_COLONY_SCORE = 60
++# FOAI: minimum score for a plain outpost (no species). A pure outpost is rated only by what its location adds
++# (supply range, local presence, gas giant / asteroid / special bonuses, minus influence upkeep), which is
++# typically 3..15, so requiring MINIMUM_COLONY_SCORE (60) for outposts meant the AI almost never built them.
++MINIMUM_OUTPOST_SCORE = 5
+ # Resource production is evaluated as production * priority_for_the_resource * RESOURCE_PRIORITY_MULTIPLIER.
+ # So raising this makes it easier for planets to reach the minimum score and in relation reduces the value of
+ # other scores, which are rated as factor * MINIMUM_COLONY_SCORE

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Applies a set of AI patches to src/freeorion: experiments/ai-strength/apply-patches 01+02+03   ("base" = none).
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SRC="$HERE/../../src/freeorion"
+set_="${1:-base}"
+[ "$set_" = "base" ] && { echo "base: AI unchanged"; exit 0; }
+IFS='+' read -ra nums <<< "$set_"
+for n in "${nums[@]}"; do
+    f=$(ls "$HERE"/patches/"$n"_*.diff 2>/dev/null | head -1)
+    [ -n "$f" ] || { echo "no patch $n in $HERE/patches" >&2; exit 1; }
+    echo "applying $(basename "$f")"
+    patch -p1 --no-backup-if-mismatch -d "$SRC" < "$f"
+done

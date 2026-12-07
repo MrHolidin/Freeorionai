@@ -52,7 +52,12 @@ There is no graphics here: everything is text. `fo help` lists all commands, `fo
 There are no victory points. You win by being the last empire standing (eliminating all others, i.e. taking or
 destroying all their planets and ships), or by peace/alliance with the remaining ones. You are eliminated when you
 have no planets and no ships. In practice: grow economy and territory, out-research and out-build the others, then
-capture their planets with troops. `fo empires` and `fo stats` show how you compare.
+capture their planets with troops. `fo empires` and `fo stats` show how you compare; `fo score` ranks all empires by
+a simple score from the public statistics (10 per populated planet, 3 per outpost, 2 per PP, 1 per RP).
+
+Your species matters a lot: `fo species <SPECIES>` lists every trait with its concrete effect in numbers (e.g. GREAT
+industry multiplies only the basic focus output, not the tech bonuses; GREAT weapons add damage per shot at each
+weapon upgrade), the environments it can live in, its likes and dislikes, and the opinion it has of you.
 
 ## Resources
 
@@ -213,6 +218,9 @@ Each populated planet has **stability** (shown in `fo planets`; internally the "
   `fo species <SPECIES>`): each liked thing adopted/present +stability, each disliked one -stability; distance from the
   capital; the capital itself (+); policies such as `PLC_RACIAL_PURITY`, `PLC_CONFORMANCE`; protection focus (x2 troops
   and defence, + stability); a negative influence stockpile (big malus).
+- XENOPHOBIC species lose stability for every visible planet of another species within 4 jumps (-2.5 in the same
+  system ... -0.5 at 4 jumps) and make nearby planets of other species unhappy; `fo planet <id>` lists the planets
+  that count.
 - `fo planet <id>` lists every contribution to stability. `fo policies` marks which policies your species like or
   dislike. Prefer liked policies; avoid disliked ones unless the benefit is worth it.
 
@@ -282,6 +290,12 @@ Each populated planet has **stability** (shown in `fo planets`; internally the "
   enough afterwards. Known enemy fleets that arrive this turn are included (`--no-inbound` leaves them out);
   `--against` adds foreign fleets that are somewhere else, e.g. a force heading for your planet. The result is marked
   UNRELIABLE when it rests on old sightings or on a planet that was never scanned - then no win chance is printed.
+  A planet seen some turns ago is assumed to have regrown its defence and shield to the remembered maximum. A
+  "BLIND SPOT" line means the system is inside a field that hides ships (ion storm, nebula) or out of your detection
+  range: enemy ships you cannot see are not counted. Without ships of your own there, it simulates the defence of your
+  planets (use `--against` to name the attacker).
+- `fo move` warns about known armed hostiles at the destination or on the route, and about visible hostile fleets
+  that are flying there ("stopping there" / "passing through"); status lists the same as THREAT lines.
 - A combat only starts if somebody there is **armed and aggressive** towards a party it is at war with (monsters and
   native planets count as at war with everybody). So an aggressive warship next to a defended native planet fights
   it EVERY turn (no repair, status reminds you with "STANCE:"); set it to obstructive if that is not intended.
@@ -304,9 +318,9 @@ Each populated planet has **stability** (shown in `fo planets`; internally the "
 - Everyone starts at war with everyone. `fo diplomacy` shows the status with each empire and pending proposals;
   `fo diplomacy propose-peace <empire id>` proposes peace, `fo diplomacy accept-peace <empire id>` accepts a
   proposal, `fo diplomacy declare-war <empire id>` declares war (`fo help diplomacy` lists all actions).
-  AI empires accept peace only sometimes; they answer at once (or not at all), and a new status applies
-  immediately - look at `fo diplomacy` right after proposing (an empire played by another agent answers on its own
-  turn). An alliance can only be proposed while at peace.
+  Other empires accept peace only sometimes. Some answer at once, others only while they play their own turn
+  (a proposal stays open until the end of the turn), and a new status applies immediately - look at `fo diplomacy`
+  right after proposing and again later in the turn. An alliance can only be proposed while at peace.
   `fo empires` also shows how the other empires stand with each other.
 - `fo chat <empire id|all> <text>` sends a message; incoming messages show in `fo status`.
 

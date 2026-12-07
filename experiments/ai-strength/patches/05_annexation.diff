@@ -1,0 +1,98 @@
+--- a/default/python/AI/StockFreeOrionAI.py	2026-12-07 14:47:47.512400066 +0000
++++ b/default/python/AI/StockFreeOrionAI.py	2026-12-07 14:49:03.076538974 +0000
+@@ -21,6 +21,7 @@
+ 
+ patch_interface()
+ 
++import AnnexationAI
+ import ColonisationAI
+ import DiplomaticCorp
+ import ExplorationAI
+@@ -334,6 +335,7 @@
+         ProductionAI.generate_production_orders,
+         ResourcesAI.generate_resources_orders,
+         PolicyAI.generate_policy_orders,
++        AnnexationAI.generate_annexation_orders,  # FOAI: spend spare IP on natives
+     ]
+ 
+     for action in action_list:
+--- /dev/null
++++ b/default/python/AI/AnnexationAI.py
+@@ -0,0 +1,77 @@
++"""FOAI: annex native planets with spare influence.
++
++The stock 0.5 AI never annexes (grep "annex" finds only a TODO), although annexation is the cheapest way to get a
++large, already populated planet and stock AIs often sit on 50-200 unused IP. This module uses the annexation calls
++that the FOAI build of the AI client exposes to every Python AI (fo.canAnnex, fo.annexationCost,
++fo.issueAnnexOrder). With a stock client it does nothing.
++
++Called once per turn after PolicyAI, so policy adoption has first claim on the influence stockpile.
++"""
++import freeOrionAIInterface as fo
++from logging import debug, info
++
++# keep this much IP after paying, so that new colony upkeep or a policy swap cannot drive the stockpile negative
++MIN_IP_RESERVE = 15.0
++# and additionally this many turns of current negative income
++RESERVE_TURNS_OF_DEFICIT = 10
++# at most this many annexations per turn (each one also lowers future income through colony upkeep)
++MAX_ANNEX_PER_TURN = 1
++
++
++def _available_ip(empire) -> float:
++    # resourceAvailable includes this turn's production (see PolicyAI); policy adoptions of this turn are paid
++    # from the same stockpile
++    production = empire.resourceProduction(fo.resourceType.influence)
++    stockpile = empire.resourceAvailable(fo.resourceType.influence) - production
++    turn = fo.currentTurn()
++    adopting = 0.0
++    for entry in empire.turnsPoliciesAdopted:
++        if entry.data() == turn:
++            policy = fo.getPolicy(entry.key())
++            if policy:
++                adopting += policy.adoptionCost()
++    reserve = MIN_IP_RESERVE + RESERVE_TURNS_OF_DEFICIT * max(0.0, -production)
++    return stockpile - adopting - reserve
++
++
++def generate_annexation_orders() -> None:
++    if not all(hasattr(fo, name) for name in ("canAnnex", "annexationCost", "issueAnnexOrder")):
++        return  # not the FOAI client build
++    empire = fo.getEmpire()
++    universe = fo.getUniverse()
++    budget = _available_ip(empire)
++    debug("Annexation: IP budget after reserve %.1f", budget)
++    if budget <= 0:
++        return
++
++    candidates = []
++    for pid in universe.planetIDs:
++        planet = universe.getPlanet(pid)
++        if not planet or not planet.unowned or not planet.speciesName:
++            continue
++        pop = planet.currentMeterValue(fo.meterType.population)
++        if pop <= 0:
++            continue
++        try:
++            if not fo.canAnnex(pid):
++                continue
++            cost = fo.annexationCost(pid)
++        except Exception:  # noqa: B902 - never let this optional module break the turn
++            continue
++        if cost < 0 or cost > budget:
++            continue
++        # prefer big populations per IP; target population counts too because natives often grow after annexation
++        target_pop = planet.currentMeterValue(fo.meterType.targetPopulation)
++        value = (pop + 0.5 * max(0.0, target_pop - pop) + 3.0) / max(cost, 1.0)
++        candidates.append((value, cost, pid, planet.name, planet.speciesName, pop))
++
++    candidates.sort(reverse=True)
++    annexed = 0
++    for value, cost, pid, name, species, pop in candidates:
++        if annexed >= MAX_ANNEX_PER_TURN or cost > budget:
++            break
++        res = fo.issueAnnexOrder(pid)
++        info("Annexation: ordering annex of %s (%s, pop %.1f) for %.1f IP -> %s", name, species, pop, cost, res)
++        if res:
++            budget -= cost
++            annexed += 1

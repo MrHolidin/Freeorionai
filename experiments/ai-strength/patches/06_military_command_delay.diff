@@ -1,0 +1,13 @@
+--- a/default/python/AI/ProductionAI.py
++++ b/default/python/AI/ProductionAI.py
+@@ -1644,6 +1644,10 @@
+     if building_type.built_or_queued_at() or not palace_planet:
+         return 0.0
+     # cost is independent of the location, but we need a valid location
++    # FOAI: 60+ PP for one military policy slot is a bad deal while the empire still has to expand; wait for
++    # turn 60 or a real economy (was: as soon as PP > 1.5 * turn cost, i.e. ~18 PP, sometimes on turn 5)
++    if fo.currentTurn() < 60 and fo.getEmpire().productionPoints < 50:
++        return 0.0
+     if fo.getEmpire().productionPoints > building_type.turn_cost(list(palace_planet)[0]) * 1.5:
+         # default selection should prefer the capital, unless its species dislikes it.
+         return _try_enqueue(building_type, get_inhabited_planets())

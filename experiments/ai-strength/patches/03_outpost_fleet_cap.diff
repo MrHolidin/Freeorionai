@@ -1,0 +1,16 @@
+--- a/default/python/AI/ProductionAI.py	2026-12-07 14:47:47.503872660 +0000
++++ b/default/python/AI/ProductionAI.py	2026-12-07 14:49:46.915672547 +0000
+@@ -936,7 +936,12 @@
+     total_outpost_fleets = queued_outpost_ships + num_outpost_fleets
+ 
+     max_colony_fleets = PriorityAI.allottedColonyTargets
+-    max_outpost_fleets = max_colony_fleets
++    # FOAI: allottedColonyTargets is computed from the cost of a *colony* pod (120 PP, 8 turns) and is 1-2 for a
++    # small empire, which also capped outposts (about 60-80 PP each) at 1-2 ships existing or queued at a time.
++    # Now at least 2, +1 per 25 PP.
++    max_outpost_fleets = max(
++        max_colony_fleets, PriorityAI.allotted_outpost_targets, 2 + int(empire.productionPoints / 25)
++    )
+ 
+     _, _, colony_build_choices = get_best_ship_info(PriorityType.PRODUCTION_COLONISATION)
+     military_emergency = PriorityAI.unmetThreat > (2.0 * MilitaryAI.get_tot_mil_rating())

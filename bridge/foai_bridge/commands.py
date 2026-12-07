@@ -1616,6 +1616,38 @@ def empire_stats():
     return out
 
 
+SCORE_FORMULA = "10 x populated planets + 3 x outposts + 2 x PP output + 1 x RP output (an eliminated empire scores 0)"
+
+
+def score_of(stats, eid):
+    pl = stats.get("PLANET_COUNT", {}).get(eid)
+    if pl is None:
+        return None
+    col = stats.get("COLONIES_COUNT", {}).get(eid, 0) or 0
+    if pl <= 0:
+        return 0.0
+    return 10 * col + 3 * max(0, pl - col) + 2 * (stats.get("PP_OUTPUT", {}).get(eid, 0) or 0) + (stats.get("RP_OUTPUT", {}).get(eid, 0) or 0)
+
+
+@command("score", "score", "game score of every empire from the public statistics", "Empire",
+         long="Score = " + SCORE_FORMULA + ". Statistics are recorded when a turn is processed, so the score lags one turn.")
+def cmd_score(ctx, args):
+    stats = empire_stats()
+    rows, data = [], []
+    for d in m.empires():
+        sc = score_of(stats, d["id"])
+        col = stats.get("COLONIES_COUNT", {}).get(d["id"])
+        pl = stats.get("PLANET_COUNT", {}).get(d["id"])
+        rows.append((-(sc if sc is not None else -1), ["%s [empire %d]%s" % (d["name"], d["id"], " (YOU)" if d["is_me"] else ""), fnum(sc, 1) if sc is not None else "?",
+                     fnum(col) if col is not None else "?", fnum(pl - col) if pl is not None and col is not None else "?",
+                     fnum(stats.get("PP_OUTPUT", {}).get(d["id"])), fnum(stats.get("RP_OUTPUT", {}).get(d["id"]))]))
+        data.append({"empire": d["id"], "name": d["name"], "me": d["is_me"], "score": sc})
+    rows.sort(key=lambda r: r[0])
+    out = table([r[1] for r in rows], ["empire", "score", "populated", "outposts", "PP", "RP"])
+    out += "\nScore = %s. From public statistics recorded when the previous turn was processed (one turn behind)." % SCORE_FORMULA
+    return out, data
+
+
 @command("stats", "stats [STAT]", "public statistics of all empires (list, or history of one statistic)", "Empire")
 def cmd_stats(ctx, args):
     recs = stat_records()
@@ -6537,10 +6569,10 @@ DIPLO_ACTIONS = {
     "Diplomacy",
     long="""Actions: propose-peace (short: peace), accept-peace, propose-alliance (short: allies), accept-alliance, end-alliance,
 declare-war (short: war), cancel (withdraw your proposal), reject (refuse theirs).
-All empires start at war with each other. A proposal stays open only for the current turn. AI empires answer at once
+All empires start at war with each other. A proposal stays open only for the current turn. Most empires answer at once
 or not at all: run `fo diplomacy` right after proposing - if the status did not change, the proposal was not accepted
-(their refusal usually also arrives as a chat line). A human or agent player answers when it plays its turn, so look
-again next turn. AI empires usually refuse peace early on. War can be declared any time and applies at once.""",
+(their refusal usually also arrives as a chat line). Some empires answer only while they play their turn, so look
+again later in the turn and next turn. Empires usually refuse peace early on. War can be declared any time and applies at once.""",
 )
 def cmd_diplomacy(ctx, args):
     if args:
@@ -6588,7 +6620,7 @@ def cmd_diplomacy(ctx, args):
         tail = ""
         if kind in ("peaceProposal", "alliesProposal"):
             tail = (" AI empires answer at once or not at all: run `fo diplomacy` now - if the status did not change, it was not accepted"
-                    " (the proposal lapses at the end of this turn; an agent-controlled empire may still accept during its turn).")
+                    " (the proposal lapses at the end of this turn; the other empire may still accept later in this turn).")
         elif kind in ("warDeclaration", "endAllies", "acceptPeaceProposal", "acceptAlliesProposal"):
             tail = " The new status applies at once (see `fo diplomacy`)."
         return ("OK: sent %s to %s. Diplomatic messages are sent immediately (they are not orders: no undo, not listed in `fo orders`).%s"
