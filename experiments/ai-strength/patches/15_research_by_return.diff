@@ -1,32 +1,33 @@
 --- a/default/python/AI/ResearchAI.py
 +++ b/default/python/AI/ResearchAI.py
-@@ -126,7 +126,29 @@
+@@ -126,7 +126,30 @@
  # GRO_SYMBIOTIC_BIO after about 1260 RP. Patches 01-09 make the AI place outposts from turn ~15 on; these stayed
  # outposts until Exobots arrived. Fast-track both (with prerequisites, PRO_NANOTECH_PROD) once Robotic Production is
  # done: about 270 RP, i.e. other techs (mostly weapons and armour) arrive ~10-15 turns later.
 -GROWTH_TECHS = ("PRO_EXOBOTS", "GRO_SYMBIOTIC_BIO")
 +#
 +# FOAI (patch 15): ordered by return. Bench logs with 12 showed Zortrium armour delayed from turn 31 to 46, lasers from
-+# 66 to 77 and Adaptive Automation from 50 to 62. Now, after Robotic Production:
++# 66 to 77 and Adaptive Automation from 50 to 62, while Exobot colonies (2-3.5 pop, ~1 PP + 1 RP for ~1.1 IP upkeep)
++# hardly pay for themselves without Adaptive Automation. Now, after Robotic Production:
 +# - the cheap military basics first: robotic hull, Zortrium armour, mass driver upgrades (about 125 RP; upgrades
 +#   also improve ships already built);
 +# - Symbiotic Biology: +1 pop per planet size on every Good/Adequate/Poor planet, the capital included (+3..5 pop,
 +#   i.e. +2..4 PP or RP there with Culture Archives' 0.5 PP per pop);
-+# - Exobots (Nanotech, which it needs, is also needed by Adaptive Automation): outposts placed since turn ~15 wait
-+#   for it, and a new colony needs 20-30 turns to grow, so it should start before Adaptive Automation arrives;
-+#   placed last (first bench run) it arrived at turn ~60 and 1.2-1.4 fewer exobot colonies were founded by turn 150;
 +# - Adaptive Automation: +2 PP flat on every populated planet with stability >= 10, whatever its focus; this is what
 +#   makes small colonies pay (an exobot colony at age 40: 2.4 PP + 0.9 RP for 1.2 IP with it, 1.8 PP + 1.1 RP
 +#   without it);
-+# - Garrison 2: +0.4 troops per pop on every planet (+10 troops on a 25-pop capital) for 25 RP, against invasions.
++# - Garrison 2: +0.4 troops per pop on every planet (+10 troops on a 25-pop capital) for 25 RP, against invasions;
++# - Exobots last. (Tried before Adaptive Automation: Exobots at turn ~42 instead of ~60, +0.4 exobot colonies but
++#   -0.5 species colonies by turn 150, as outposts got exobots before a species could settle them, and Adaptive
++#   Automation 6-12 turns later; populated planets unchanged, mixed games no better.)
 +GROWTH_TECHS = (
 +    "SHP_MIL_ROBO_CONT",
 +    "SHP_ZORTRIUM_PLATE",
 +    "SHP_WEAPON_1_4",
 +    "GRO_SYMBIOTIC_BIO",
-+    "PRO_EXOBOTS",
 +    "PRO_ADAPTIVE_AUTOMATION",
 +    "DEF_GARRISON_2",
++    "PRO_EXOBOTS",
 +)
  GROWTH_TECHS_MIN_TURN = 10
  

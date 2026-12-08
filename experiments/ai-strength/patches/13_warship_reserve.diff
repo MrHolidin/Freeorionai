@@ -73,7 +73,7 @@
          debug("Outpost reserve: outposts got %.0f%% of PP in the last turns, nothing to do", 100 * share)
          return 0
  
-@@ -1366,6 +1380,220 @@
+@@ -1366,6 +1380,251 @@
              warning("Failed enqueueing %s at planet %s, got result %d" % (building_name, planet, res))
  
  
@@ -81,20 +81,19 @@
 +# New ships are normally ordered only from PP left over after the queue (see the loop at the end of
 +# generate_production_orders). With the outpost reserve (07) and colony buildings (11) at the front of the queue,
 +# warships got 16% of all PP in the bench (28% with 01-09, 43-54% for the unchanged AI), the patched empires had
-+# half the ships of the unchanged AI in mixed maniacal games and lost capitals to it. Now queued warships are kept
-+# at the front of the queue as long as their full build rate is below a share of the PP: a baseline by aggression
-+# (ramped in over the first turns), more when an enemy empire's supply range touches ours, and more when enemy
-+# fleets seen near our systems are strong compared to our own fleet. This is a floor: more warships are still
-+# ordered from left-over PP as before.
++# half the ships of the unchanged AI in mixed maniacal games and lost capitals to it. Now warships get at least a
++# share of the PP over the last turns: a baseline by aggression (ramped in over the first turns), more when an enemy
++# empire's supply range touches ours, and more when enemy fleets seen near our systems are strong compared to our
++# own fleet. This is a floor: more warships are still ordered from left-over PP as before.
 +WARSHIP_PP_SHARE = {
 +    "beginner": 0.10,
 +    "turtle": 0.15,
-+    "cautious": 0.20,
-+    "typical": 0.25,
-+    "aggressive": 0.30,
-+    "maniacal": 0.33,
++    "cautious": 0.22,
++    "typical": 0.30,
++    "aggressive": 0.33,
++    "maniacal": 0.36,
 +}
-+WARSHIP_SHARE_RAMP = (8, 30)  # no floor before the first turn, full baseline from the second
++WARSHIP_SHARE_RAMP = (12, 35)  # no floor before the first turn, full baseline from the second
 +WARSHIP_SHARE_BORDER = 0.07  # an enemy empire's supply range is at most one jump from one of our systems
 +WARSHIP_SHARE_THREAT_MAX = 0.25  # strong enemy fleets near our systems
 +WARSHIP_SHARE_MAX = 0.6
@@ -176,11 +175,16 @@
 +    """
 +    FOAI: let queued warships get `share` of the PP (see WARSHIP_PP_SHARE).
 +
-+    A queue item takes PP up to its full rate (cost / minimum build time) in queue order, and one warship's rate can
-+    exceed the whole PP of a young empire. So the warships are not simply put first: they are placed after the
-+    leading other items whose full rates add up to (1 - share) of the PP, with the share corrected by what warships
-+    actually got during the last WARSHIP_PP_WINDOW turns; and a new warship is enqueued when the queued ones cannot
-+    absorb the share.
++    A queue item takes PP up to its full rate (cost / minimum build time) in queue order, and a warship's rate is
++    usually above all the PP the queue has left for it (in the first bench run of this patch: above the empire's
++    whole PP in 99% of the reserve's orders before 25 PP, in 50% at 40-80 PP). A queued warship therefore takes
++    everything behind it, and little PP was left over for the ships the AI orders from left-over PP (colony ships
++    1-3% and troop ships 3-7% of the PP; the unchanged AI 9-14% and 12-17%), while warships got 44-47%. So the
++    warships are switched on and off by what they actually got during the last WARSHIP_PP_WINDOW turns:
++    - below the share: unpaused and placed after the leading other items whose full rates add up to (1 - share) of
++      the PP (the share corrected by the shortfall); a new warship is enqueued if the queued ones cannot absorb it;
++    - at or above the share: paused (they keep their progress), so the other items and the left-over orders get
++      the PP. Warships ordered from left-over PP this turn are not paused before next turn.
 +    """
 +    if capital_id is None or capital_id == INVALID_ID:
 +        return
@@ -192,38 +196,65 @@
 +    military_roles = (ShipRoleType.MILITARY, ShipRoleType.MILITARY_ATTACK)
 +
 +    def scan():
-+        result = []  # (is warship, allocation, full rate) in queue order
++        result = []  # (is warship, allocation, full rate, paused) in queue order
 +        for index in range(len(queue)):
 +            element = queue[index]
 +            cost, time = empire.productionCostAndTime(element)
-+            rate = element.blocksize * cost / max(time, 1) if element.turnsLeft != -1 else 0.0
++            paused = element.paused
++            rate = element.blocksize * cost / max(time, 1) if (element.turnsLeft != -1 or paused) else 0.0
 +            warship = (
 +                element.buildType == EmpireProductionTypes.BT_SHIP
 +                and aistate.get_ship_role(element.designID) in military_roles
 +            )
-+            result.append((warship, element.allocation, rate))
++            result.append((warship, element.allocation, rate, paused))
 +        return result
 +
++    def set_paused(pause: bool) -> int:
++        changed = 0
++        for index, (war, _, _, paused) in enumerate(elements):
++            if war and paused != pause:
++                if fo.issuePauseProductionOrder(index, pause):
++                    changed += 1
++                else:
++                    warning("Warship reserve: failed to %s queue item %d", "pause" if pause else "resume", index)
++        return changed
++
 +    elements = scan()
-+    _warship_pp_history.setdefault(turn, (sum(alloc for war, alloc, _ in elements if war), total_pp))
++    _warship_pp_history.setdefault(turn, (sum(alloc for war, alloc, _, _ in elements if war), total_pp))
 +    for old_turn in [t for t in _warship_pp_history if t <= turn - WARSHIP_PP_WINDOW]:
 +        del _warship_pp_history[old_turn]
 +    spent = sum(alloc for alloc, _ in _warship_pp_history.values())
 +    available = sum(pp for _, pp in _warship_pp_history.values())
 +    past_share = spent / available if available > 0 else 0.0
-+    if share <= 0:
++    if share <= 0 or past_share >= share:
++        changed = set_paused(True) if share > 0 else set_paused(False)
++        debug(
++            "Warship reserve: share %.2f, got %.2f in the last %d turns -> %s %d queued warship items",
++            share,
++            past_share,
++            len(_warship_pp_history),
++            "paused" if share > 0 else "resumed",
++            changed,
++        )
++        if changed:
++            fo.updateProductionQueue()
 +        return
++    resumed = set_paused(False)
++    if resumed:
++        fo.updateProductionQueue()
++        elements = scan()
 +    effective_share = max(0.0, min(0.9, share + 0.5 * (share - past_share)))
-+    capacity = sum(rate for war, _, rate in elements if war)
++    capacity = sum(rate for war, _, rate, _ in elements if war)
 +    debug(
 +        "Warship reserve: share %.2f, got %.2f in the last %d turns -> aim at %.2f of %.1f PP; "
-+        "%d queued warship items with full rate %.1f",
++        "%d queued warship items (%d resumed) with full rate %.1f",
 +        share,
 +        past_share,
 +        len(_warship_pp_history),
 +        effective_share,
 +        total_pp,
-+        sum(1 for war, _, _ in elements if war),
++        sum(1 for war, _, _, _ in elements if war),
++        resumed,
 +        capacity,
 +    )
 +
@@ -258,13 +289,13 @@
 +            debug("Warship reserve: no warship design available")
 +
 +    # place the warships after the leading other items that take (1 - effective_share) of the PP
-+    # (an item that would overshoot that budget goes behind the warships while they got less than their share)
++    # (an item that would overshoot that budget goes behind the warships: they got less than their share)
 +    others_budget = (1.0 - effective_share) * total_pp
 +    position = 0  # queue index where the first warship should be
 +    cum = 0.0
-+    for war, _, rate in elements:
++    for war, _, rate, _ in elements:
 +        if not war:
-+            if cum >= others_budget or (cum + rate > others_budget and past_share < share):
++            if cum >= others_budget or cum + rate > others_budget:
 +                break
 +            cum += rate
 +        position += 1
